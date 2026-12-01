@@ -362,5 +362,10 @@ class WebModellerApiTest(unittest.TestCase):
         self.assertEqual(ozet2["model_durumu"]["cozumlenen"], "gemini-4-carbon-high")
 
 
+    def test_modeller_tracked_files_listesinde(self):
+        v = json.loads((ROOT / "studio.version").read_text(encoding="utf-8"))
+        self.assertIn("scripts/modeller.py", v.get("tracked_files", []))
+
+
 if __name__ == "__main__":
     unittest.main()
