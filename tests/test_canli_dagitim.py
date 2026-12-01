@@ -260,5 +260,126 @@ class TestCanliDagitim(unittest.TestCase):
         self.assertIn("kaydedilmemiş değişiklikler var", err)
 
 
+class TestCanliDagitimGercekGit(unittest.TestCase):
+    """Gerçek geçici git deposu ile dal izolasyonu, worktree merge ve master senkronizasyonu testleri."""
+
+    def _git(self, cwd: Path, *args: str):
+        import subprocess
+        res = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr}")
+        return res.stdout.strip()
+
+    def _yeni_repo_ve_remote(self, tmp: Path) -> tuple[Path, Path]:
+        origin = tmp / "origin.git"
+        repo = tmp / "repo"
+        origin.mkdir()
+        repo.mkdir()
+        self._git(origin, "init", "--bare")
+        self._git(repo, "init", "-b", "master")
+        self._git(repo, "config", "user.email", "test@studio.local")
+        self._git(repo, "config", "user.name", "Studio Test")
+        self._git(repo, "remote", "add", "origin", str(origin))
+        (repo / "index.vue").write_text("button: bg-white/90\n", encoding="utf-8")
+        (repo / "workspace").mkdir()
+        (repo / "workspace" / "pano_snapshot.json").write_text('{"v": 1}\n', encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-m", "initial")
+        self._git(repo, "push", "-u", "origin", "master")
+        return repo, origin
+
+    def test_birlestir_aktif_feature_dalini_ve_kirli_dosyalari_bozmaz(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._yeni_repo_ve_remote(Path(td))
+
+            # 1. Onaylanacak feature/272 dalını oluştur
+            self._git(repo, "checkout", "-b", "feature/272", "master")
+            (repo / "talep272.txt").write_text("ok-272\n", encoding="utf-8")
+            self._git(repo, "add", "talep272.txt")
+            self._git(repo, "commit", "-m", "feat: talep 272")
+            self._git(repo, "push", "-u", "origin", "feature/272")
+
+            # 2. Aktif çalışma dalı feature/297'ye geç ve commit edilmemiş blog değişikliği bırak
+            self._git(repo, "checkout", "-b", "feature/297", "master")
+            (repo / "blog.vue").write_text("<NuxtLink to='/blog'>Blog</NuxtLink>\n", encoding="utf-8")
+            self._git(repo, "add", "blog.vue")
+            self._git(repo, "commit", "-m", "feat(blog): blog linki")
+            (repo / "blog.vue").write_text("<NuxtLink to='/blog'>Blog WIP</NuxtLink>\n", encoding="utf-8")
+
+            # 3. feature/297 aktifken müşteri panelinden feature/272 onaylansın
+            res = CD.gorev_dali_birlestir("feature/272", cwd=repo)
+            self.assertTrue(res["ok"], res)
+
+            # Aktif dal hâlâ feature/297 olmalı ve WIP blog değişikliği korunmalı
+            self.assertEqual(CD.mevcut_dal_bul(repo), "feature/297")
+            self.assertIn("Blog WIP", (repo / "blog.vue").read_text(encoding="utf-8"))
+
+            # feature/272 master'a birleşmiş ve silinmiş olmalı
+            self.assertFalse(CD._dal_var_mi(repo, "feature/272"))
+            master_files = self._git(repo, "ls-tree", "--name-only", "master")
+            self.assertIn("talep272.txt", master_files)
+
+    def test_gorev_dali_hazirla_mevcut_dala_guncel_masteri_senkronize_eder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._yeni_repo_ve_remote(Path(td))
+
+            # Eski master'dan feature/297 aç
+            self._git(repo, "checkout", "-b", "feature/297", "master")
+            (repo / "blog.vue").write_text("blog page\n", encoding="utf-8")
+            self._git(repo, "add", "blog.vue")
+            self._git(repo, "commit", "-m", "feat(blog): initial")
+
+            # Master'a yeni bugfix (TALEP-042) girsin
+            self._git(repo, "checkout", "master")
+            (repo / "index.vue").write_text("button: dark:bg-bg-elevated\n", encoding="utf-8")
+            self._git(repo, "add", "index.vue")
+            self._git(repo, "commit", "-m", "fix(talep-042): dark mode button")
+            self._git(repo, "push", "origin", "master")
+
+            # feature/297 tekrar hazırlandığında master'daki TALEP-042 otomatik senkronize edilmeli
+            res = CD.gorev_dali_hazirla({"tur": "GELISTIRME", "github_issue_number": 297}, cwd=repo)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(CD.mevcut_dal_bul(repo), "feature/297")
+            self.assertIn("dark:bg-bg-elevated", (repo / "index.vue").read_text(encoding="utf-8"))
+            self.assertTrue((repo / "blog.vue").exists())
+
+    def test_guvenli_merge_kaynak_kod_cakismasini_ezmez_meta_dosyayi_cozer(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._yeni_repo_ve_remote(Path(td))
+
+            # 1. Meta dosya çakışması (workspace/pano_snapshot.json) otomatik çözülmeli
+            self._git(repo, "checkout", "-b", "feature/meta", "master")
+            (repo / "workspace" / "pano_snapshot.json").write_text('{"v": 2}\n', encoding="utf-8")
+            self._git(repo, "add", "workspace/pano_snapshot.json")
+            self._git(repo, "commit", "-m", "meta branch")
+
+            self._git(repo, "checkout", "master")
+            (repo / "workspace" / "pano_snapshot.json").write_text('{"v": 3}\n', encoding="utf-8")
+            self._git(repo, "add", "workspace/pano_snapshot.json")
+            self._git(repo, "commit", "-m", "meta master")
+
+            ok_meta, err_meta = CD._guvenli_merge(repo, "feature/meta", "merge meta")
+            self.assertTrue(ok_meta, err_meta)
+
+            # 2. Kaynak kod çakışması (index.vue) sessizce ezilmemeli, abort edilmeli
+            self._git(repo, "checkout", "-b", "feature/kod", "master")
+            (repo / "index.vue").write_text("button: old-transparent\n", encoding="utf-8")
+            self._git(repo, "add", "index.vue")
+            self._git(repo, "commit", "-m", "old index.vue")
+
+            self._git(repo, "checkout", "master")
+            (repo / "index.vue").write_text("button: dark-mode-fixed\n", encoding="utf-8")
+            self._git(repo, "add", "index.vue")
+            self._git(repo, "commit", "-m", "fix dark mode")
+
+            ok_kod, err_kod = CD._guvenli_merge(repo, "feature/kod", "merge kod")
+            self.assertFalse(ok_kod)
+            self.assertIn("index.vue", err_kod)
+            self.assertIn("dark-mode-fixed", (repo / "index.vue").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,23 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Çakışma durumunda yalnızca bu otomatik üretilen durum/meta dosyaları --theirs ile çözülür;
+# gerçek kaynak kod dosyalarındaki çakışmalar sessizce ezilmez.
+_OTOMATIK_COZULEBILIR_DOSYALAR = (
+    ".studio-version",
+    "workspace/pano_snapshot.json",
+    "workspace/.modeller.json",
+    "workspace/.web.pid",
+    "workspace/docs/musteri_talepleri.md",
+    "workspace/docs/regresyon_uyarilari.md",
+    "workspace/src/frontend/data/build-info.json",
+    "workspace/src/frontend/public/version.json",
+)
 
 
 def ana_dal_bul(cwd: Path | None = None) -> str:
@@ -65,11 +79,128 @@ def mevcut_dal_bul(cwd: Path | None = None) -> str:
             text=True,
             cwd=str(work_dir)
         )
-        if res.returncode == 0 and res.stdout.strip():
+        if res.returncode == 0 and isinstance(res.stdout, str) and res.stdout.strip():
             return res.stdout.strip()
     except Exception:
         pass
     return os.getenv("STUDIO_GIT_BRANCH", "studio/calisma")
+
+
+def _dal_var_mi(work_dir: Path, dal_adi: str) -> bool:
+    """Belirtilen yerel git dalının var olup olmadığını kontrol eder."""
+    if not dal_adi:
+        return False
+    try:
+        return subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{dal_adi}"],
+            cwd=str(work_dir)
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def _onceki_dala_don(work_dir: Path, onceki_dal: str, ana_dal: str, silinen_dallar: set[str] | None = None) -> None:
+    """İşlem öncesi aktif dala (silinmediyse ve hâlâ varsa) güvenli şekilde geri döner."""
+    silinen = silinen_dallar or set()
+    hedef = ""
+    if onceki_dal and onceki_dal not in silinen and _dal_var_mi(work_dir, onceki_dal):
+        hedef = onceki_dal
+    elif ana_dal and _dal_var_mi(work_dir, ana_dal):
+        hedef = ana_dal
+    if hedef:
+        subprocess.run(["git", "checkout", "-q", hedef], capture_output=True, text=True, cwd=str(work_dir))
+
+
+def _guvenli_merge(work_dir: Path, kaynak_dal: str, mesaj: str, no_ff: bool = True) -> tuple[bool, str]:
+    """Kör `-X theirs` kullanmadan temiz 3-yollu merge yapar.
+    Çakışma yalnızca bilinen meta/durum dosyalarındaysa otomatik çözer;
+    kaynak kod dosyalarında çakışma varsa canlı düzeltmeleri ezmemek için abort eder."""
+    cmd = ["git", "merge"]
+    if no_ff:
+        cmd.append("--no-ff")
+    cmd.extend([kaynak_dal, "-m", mesaj])
+
+    res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(work_dir))
+    if res.returncode == 0:
+        return True, ""
+
+    diff_u = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=U"],
+        capture_output=True,
+        text=True,
+        cwd=str(work_dir)
+    )
+    cakisanlar = [
+        line.strip()
+        for line in (diff_u.stdout.splitlines() if isinstance(diff_u.stdout, str) else [])
+        if line.strip()
+    ]
+
+    if cakisanlar and all(f in _OTOMATIK_COZULEBILIR_DOSYALAR for f in cakisanlar):
+        for f in cakisanlar:
+            subprocess.run(["git", "checkout", "--theirs", "--", f], capture_output=True, text=True, cwd=str(work_dir))
+            subprocess.run(["git", "add", "--", f], capture_output=True, text=True, cwd=str(work_dir))
+        commit_res = subprocess.run(
+            ["git", "commit", "--no-edit", "-m", mesaj],
+            capture_output=True,
+            text=True,
+            cwd=str(work_dir)
+        )
+        if commit_res.returncode == 0:
+            return True, ""
+
+    subprocess.run(["git", "merge", "--abort"], capture_output=True, text=True, cwd=str(work_dir))
+    err_detail = ", ".join(cakisanlar) if cakisanlar else (res.stderr.strip() if isinstance(res.stderr, str) else "")
+    return False, f"Merge çakışması: {err_detail}"
+
+
+def dali_ana_dalla_senkronize_et(work_dir: Path, dal_adi: str, ana_dal: str) -> tuple[bool, str]:
+    """Aktif izole dalı (feature/*, bug/*) güncel ana dal (master/main) ile senkronize eder.
+    Böylece uzun süren dallar eski tabanda kalmaz ve canlı düzeltmeler yerelde de görünür.
+    Çakışma olursa dalı bozmadan merge'i iptal edip uyarı döndürür."""
+    if not ana_dal or dal_adi == ana_dal:
+        return True, ""
+
+    # Remote'dan güncel ana dalı sessizce çek (çevrimdışıysa sorun etmez)
+    subprocess.run(["git", "fetch", "origin", ana_dal], capture_output=True, text=True, cwd=str(work_dir))
+
+    adaylar = []
+    origin_ref = f"origin/{ana_dal}"
+    if subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/{origin_ref}"],
+        cwd=str(work_dir)
+    ).returncode == 0:
+        adaylar.append(origin_ref)
+    if _dal_var_mi(work_dir, ana_dal):
+        adaylar.append(ana_dal)
+
+    senkron_edilen = []
+    for ref in adaylar:
+        cnt = subprocess.run(
+            ["git", "rev-list", "--count", f"HEAD..{ref}"],
+            capture_output=True,
+            text=True,
+            cwd=str(work_dir)
+        )
+        if cnt.returncode != 0 or not isinstance(cnt.stdout, str):
+            continue
+        sayac_str = cnt.stdout.strip()
+        if not sayac_str.isdigit() or int(sayac_str) == 0:
+            continue
+
+        ok_m, err_m = _guvenli_merge(
+            work_dir,
+            ref,
+            mesaj=f"chore(sync): '{ref}' güncel değişiklikleri '{dal_adi}' dalına alındı",
+            no_ff=False
+        )
+        if not ok_m:
+            return False, f"'{ref}' senkronizasyonu atlandı ({err_m})"
+        senkron_edilen.append(f"{ref} (+{sayac_str})")
+
+    if senkron_edilen:
+        return True, f"Güncel ana dal senkronize edildi: {', '.join(senkron_edilen)}"
+    return True, ""
 
 
 def _calisma_dizinini_guvenceye_al(work_dir: Path) -> bool:
@@ -322,60 +453,142 @@ def ana_dala_gec(work_dir: Path, ana_dal: str) -> tuple[bool, str]:
 
 
 def gorev_dali_hazirla(task_or_talep: dict | str, cwd: Path | None = None) -> dict:
-    """Görev veya talep için master/main tabanlı izole dal açar veya mevcut dala geçer."""
+    """Görev veya talep için master/main tabanlı izole dal açar veya mevcut dala geçer.
+    Mevcut bir izole dala geçildiğinde güncel ana dal (master/main) değişiklikleri de
+    güvenli şekilde dala senkronize edilir."""
     work_dir = cwd or ROOT
     ana_dal = ana_dal_bul(work_dir)
     dal_adi = gorev_dali_adi(task_or_talep, cwd=work_dir)
 
     stashed = _calisma_dizinini_guvenceye_al(work_dir)
+    senkron_notu = ""
 
     try:
-        dal_var = subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{dal_adi}"],
-            cwd=str(work_dir)
-        ).returncode == 0
+        dal_var = _dal_var_mi(work_dir, dal_adi)
 
         if dal_var:
             c = subprocess.run(["git", "checkout", dal_adi], capture_output=True, text=True, cwd=str(work_dir))
             if c.returncode != 0:
                 return {"ok": False, "mesaj": f"'{dal_adi}' dalına geçilemedi: {c.stderr.strip()}", "dal": dal_adi}
+            _, senkron_notu = dali_ana_dalla_senkronize_et(work_dir, dal_adi, ana_dal)
         else:
             ok_main, err_main = ana_dala_gec(work_dir, ana_dal)
             if ok_main:
                 subprocess.run(["git", "pull", "--ff-only", "origin", ana_dal], capture_output=True, text=True, cwd=str(work_dir))
-            
+
             c_new = subprocess.run(["git", "checkout", "-b", dal_adi, ana_dal], capture_output=True, text=True, cwd=str(work_dir))
             if c_new.returncode != 0:
                 return {"ok": False, "mesaj": f"'{dal_adi}' dalı oluşturulamadı: {c_new.stderr.strip()}", "dal": dal_adi}
 
+        mesaj = f"İzole dal '{dal_adi}' hazırlandı (taban: '{ana_dal}')."
+        if senkron_notu:
+            mesaj += f" {senkron_notu}."
         return {
             "ok": True,
-            "mesaj": f"İzole dal '{dal_adi}' hazırlandı (taban: '{ana_dal}').",
+            "mesaj": mesaj,
             "dal": dal_adi,
-            "ana_dal": ana_dal
+            "ana_dal": ana_dal,
+            "senkron_notu": senkron_notu
         }
     finally:
         if stashed:
             _calisma_dizinini_geri_yukle(work_dir)
 
 
-def gorev_dali_birlestir(dal_adi_veya_talep: str, issue_number: int | None = None, mesaj: str = "", cwd: Path | None = None) -> dict:
-    """Tamamlanan izole dalı ana dala merge edip pushlar ve dalı yerel/uzaktan temizler."""
-    work_dir = cwd or ROOT
-    ana_dal = ana_dal_bul(work_dir)
-    dal_adi = dal_adi_veya_talep if dal_adi_veya_talep.startswith(("bug/", "feature/", "task/")) else gorev_dali_adi(dal_adi_veya_talep, cwd=work_dir)
+def _gorev_birlestirme_sonrasi_temizlik(
+    work_dir: Path,
+    dal_adi: str,
+    dal_adi_veya_talep: str,
+    ana_dal: str,
+    issue_number: int | None
+) -> dict:
+    """Başarılı merge + push sonrası dal silme, issue kapatma ve talep kilitleme adımları."""
+    subprocess.run(["git", "branch", "-D", dal_adi], capture_output=True, text=True, cwd=str(work_dir))
+    subprocess.run(["git", "push", "origin", "--delete", dal_adi], capture_output=True, text=True, cwd=str(work_dir))
 
-    stashed = _calisma_dizinini_guvenceye_al(work_dir)
+    if issue_number:
+        try:
+            sys.path.insert(0, str(work_dir / "scripts"))
+            import github_issue_bridge as GH
+            GH.github_issue_kapat(issue_number, kapanis_notu=f"İzole dal '{dal_adi}' ana dala birleştirilerek yayınlandı.", cwd=work_dir)
+        except Exception:
+            pass
 
     try:
-        dal_var = subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{dal_adi}"],
-            cwd=str(work_dir)
-        ).returncode == 0
+        sys.path.insert(0, str(work_dir / "scripts"))
+        import musteri_talepleri as MT
+        target_tid = None
+        if dal_adi_veya_talep.upper().startswith("TALEP-"):
+            target_tid = dal_adi_veya_talep.upper()
+        elif issue_number:
+            for item in (MT.db_tum_talepler() if hasattr(MT, 'db_tum_talepler') else []):
+                if item.get("github_issue_number") == issue_number:
+                    target_tid = item.get("id")
+                    break
+        if target_tid:
+            MT.guncelle(target_tid, durum="CANLIDA",
+                        studio_notu=f"İzole dal '{dal_adi}' ana dala birleştirildi ve canlıya alındı (kilitlendi).",
+                        zorla=True)
+    except Exception:
+        pass
 
-        if not dal_var:
-            return {"ok": False, "mesaj": f"'{dal_adi}' dalı yerelde bulunamadı."}
+    return {
+        "ok": True,
+        "mesaj": f"'{dal_adi}' başarıyla '{ana_dal}' dalına birleştirildi ve dal temizlendi.",
+        "ana_dal": ana_dal,
+        "dal": dal_adi
+    }
 
+
+def gorev_dali_birlestir(dal_adi_veya_talep: str, issue_number: int | None = None, mesaj: str = "", cwd: Path | None = None) -> dict:
+    """Tamamlanan izole dalı ana dala merge edip pushlar ve dalı yerel/uzaktan temizler.
+    Aktif çalışma dizininde farklı bir dal açıksa (örn. devam eden başka bir özellik dalı),
+    birleştirmeyi geçici izole git worktree içinde yaparak çalışma dizinine ve yerel test
+    sunucusuna hiç dokunmaz; fallback durumunda da önceki aktif dala geri döner."""
+    work_dir = cwd or ROOT
+    ana_dal = ana_dal_bul(work_dir)
+    onceki_dal = mevcut_dal_bul(work_dir)
+    dal_adi = dal_adi_veya_talep if dal_adi_veya_talep.startswith(("bug/", "feature/", "task/")) else gorev_dali_adi(dal_adi_veya_talep, cwd=work_dir)
+
+    if not _dal_var_mi(work_dir, dal_adi):
+        return {"ok": False, "mesaj": f"'{dal_adi}' dalı yerelde bulunamadı."}
+
+    m_msg = mesaj.strip() or f"merge: {dal_adi} ana dala aktarıldı (onaylandı)"
+    if issue_number and f"#{issue_number}" not in m_msg:
+        m_msg += f" (closes #{issue_number})"
+
+    # İzole worktree yolu: çalışma dizini başka bir dalda aktifse (örn. feature/297)
+    # ana çalışma dizinini ve yerel dev sunucusunu hiç bozmadan geçici worktree'de merge et.
+    if onceki_dal and onceki_dal not in (ana_dal, dal_adi):
+        tmp_wt = Path(tempfile.mkdtemp(prefix="studio_merge_"))
+        wt_olustu = False
+        try:
+            wt_res = subprocess.run(
+                ["git", "worktree", "add", str(tmp_wt), ana_dal],
+                capture_output=True,
+                text=True,
+                cwd=str(work_dir)
+            )
+            if wt_res.returncode == 0 and (tmp_wt / ".git").exists():
+                wt_olustu = True
+                subprocess.run(["git", "pull", "--ff-only", "origin", ana_dal], capture_output=True, text=True, cwd=str(tmp_wt))
+                ok_m, err_m = _guvenli_merge(tmp_wt, dal_adi, m_msg, no_ff=True)
+                if not ok_m:
+                    return {"ok": False, "mesaj": err_m}
+                c4 = subprocess.run(["git", "push", "origin", ana_dal], capture_output=True, text=True, cwd=str(tmp_wt))
+                if c4.returncode != 0:
+                    return {"ok": False, "mesaj": f"'{ana_dal}' remote'a push edilemedi: {c4.stderr.strip()}"}
+                return _gorev_birlestirme_sonrasi_temizlik(work_dir, dal_adi, dal_adi_veya_talep, ana_dal, issue_number)
+        finally:
+            if wt_olustu:
+                subprocess.run(["git", "worktree", "remove", "--force", str(tmp_wt)], capture_output=True, text=True, cwd=str(work_dir))
+            shutil.rmtree(tmp_wt, ignore_errors=True)
+
+    # Yerinde birleştirme (fallback veya zaten ana_dal/dal_adi üzerindeysek)
+    stashed = _calisma_dizinini_guvenceye_al(work_dir)
+    dal_silindi = False
+
+    try:
         # 1. Ana dala geç
         ok1, err1 = ana_dala_gec(work_dir, ana_dal)
         if not ok1:
@@ -384,65 +597,22 @@ def gorev_dali_birlestir(dal_adi_veya_talep: str, issue_number: int | None = Non
         # 2. Remote'dan en son halini al
         subprocess.run(["git", "pull", "--ff-only", "origin", ana_dal], capture_output=True, text=True, cwd=str(work_dir))
 
-        # 3. Dalı merge et
-        m_msg = mesaj.strip() or f"merge: {dal_adi} ana dala aktarıldı (onaylandı)"
-        if issue_number and f"#{issue_number}" not in m_msg:
-            m_msg += f" (closes #{issue_number})"
-
-        c3 = subprocess.run(
-            ["git", "merge", "--no-ff", "-X", "theirs", dal_adi, "-m", m_msg],
-            capture_output=True,
-            text=True,
-            cwd=str(work_dir)
-        )
-        if c3.returncode != 0:
-            subprocess.run(["git", "merge", "--abort"], capture_output=True, text=True, cwd=str(work_dir))
-            return {"ok": False, "mesaj": f"Merge çakışması: {c3.stderr.strip()}"}
+        # 3. Dalı güvenli merge et
+        ok_m, err_m = _guvenli_merge(work_dir, dal_adi, m_msg, no_ff=True)
+        if not ok_m:
+            return {"ok": False, "mesaj": err_m}
 
         # 4. Remote'a push et
         c4 = subprocess.run(["git", "push", "origin", ana_dal], capture_output=True, text=True, cwd=str(work_dir))
         if c4.returncode != 0:
             return {"ok": False, "mesaj": f"'{ana_dal}' remote'a push edilemedi: {c4.stderr.strip()}"}
 
-        # 5. Dalı sil (yerel ve uzaktan)
-        subprocess.run(["git", "branch", "-D", dal_adi], capture_output=True, text=True, cwd=str(work_dir))
-        subprocess.run(["git", "push", "origin", "--delete", dal_adi], capture_output=True, text=True, cwd=str(work_dir))
-
-        # 6. GitHub Issue'yu kapat
-        if issue_number:
-            try:
-                sys.path.insert(0, str(work_dir / "scripts"))
-                import github_issue_bridge as GH
-                GH.github_issue_kapat(issue_number, kapanis_notu=f"İzole dal '{dal_adi}' ana dala birleştirilerek yayınlandı.", cwd=work_dir)
-            except Exception:
-                pass
-
-        # 7. Talebi CANLIDA olarak işaretle ve kilitle
-        try:
-            sys.path.insert(0, str(work_dir / "scripts"))
-            import musteri_talepleri as MT
-            target_tid = None
-            if dal_adi_veya_talep.upper().startswith("TALEP-"):
-                target_tid = dal_adi_veya_talep.upper()
-            elif issue_number:
-                for item in (MT.db_tum_talepler() if hasattr(MT, 'db_tum_talepler') else []):
-                    if item.get("github_issue_number") == issue_number:
-                        target_tid = item.get("id")
-                        break
-            if target_tid:
-                MT.guncelle(target_tid, durum="CANLIDA",
-                            studio_notu=f"İzole dal '{dal_adi}' ana dala birleştirildi ve canlıya alındı (kilitlendi).",
-                            zorla=True)
-        except Exception:
-            pass
-
-        return {
-            "ok": True,
-            "mesaj": f"'{dal_adi}' başarıyla '{ana_dal}' dalına birleştirildi ve dal temizlendi.",
-            "ana_dal": ana_dal,
-            "dal": dal_adi
-        }
+        # 5-7. Dalı sil, issue'yu kapat ve talebi kilitle
+        dal_silindi = True
+        return _gorev_birlestirme_sonrasi_temizlik(work_dir, dal_adi, dal_adi_veya_talep, ana_dal, issue_number)
     finally:
+        if onceki_dal and onceki_dal != ana_dal:
+            _onceki_dala_don(work_dir, onceki_dal, ana_dal, silinen_dallar={dal_adi} if dal_silindi else set())
         if stashed:
             _calisma_dizinini_geri_yukle(work_dir)
 
@@ -515,6 +685,7 @@ def canliya_dagit_tekil(talep_id: str, cwd: Path | None = None) -> dict:
                      f"(Zaten canlıda olabilir veya doğrudan commit mesajında yer almamış olabilir)."
         }
 
+    onceki_dal = mevcut_dal_bul(work_dir)
     stashed = _calisma_dizinini_guvenceye_al(work_dir)
 
     try:
@@ -558,7 +729,7 @@ def canliya_dagit_tekil(talep_id: str, cwd: Path | None = None) -> dict:
             "commits": [c[:8] for c in commits]
         }
     finally:
-        subprocess.run(["git", "checkout", "-q", calisma_dali], capture_output=True, text=True, cwd=str(work_dir))
+        _onceki_dala_don(work_dir, onceki_dal or calisma_dali, ana_dal)
         if stashed:
             _calisma_dizinini_geri_yukle(work_dir)
 
@@ -571,7 +742,9 @@ def canliya_dagit_hepsi(cwd: Path | None = None) -> dict:
     if calisma_dali == ana_dal:
         calisma_dali = "studio/calisma"
 
+    onceki_dal = mevcut_dal_bul(work_dir)
     stashed = _calisma_dizinini_guvenceye_al(work_dir)
+    birlestirilen_dallar: list[str] = []
 
     try:
         # 1. Ana dala geç ve güncelle
@@ -586,31 +759,18 @@ def canliya_dagit_hepsi(cwd: Path | None = None) -> dict:
         br_res = subprocess.run(["git", "branch", "--list", "bug/*", "feature/*"], capture_output=True, text=True, cwd=str(work_dir))
         izole_dallar = [b.strip().lstrip("* ") for b in br_res.stdout.splitlines() if b.strip()]
 
-        birlestirilen_dallar = []
         for d in izole_dallar:
-            m_res = subprocess.run(
-                ["git", "merge", "--no-ff", "-X", "theirs", d, "-m", f"merge: {d} ana dala birleştirildi"],
-                capture_output=True, text=True, cwd=str(work_dir)
-            )
-            if m_res.returncode == 0:
+            ok_m, _ = _guvenli_merge(work_dir, d, f"merge: {d} ana dala birleştirildi", no_ff=True)
+            if ok_m:
                 birlestirilen_dallar.append(d)
                 # Birleştirilen dalı sil
                 subprocess.run(["git", "branch", "-D", d], capture_output=True, text=True, cwd=str(work_dir))
                 subprocess.run(["git", "push", "origin", "--delete", d], capture_output=True, text=True, cwd=str(work_dir))
-            else:
-                subprocess.run(["git", "merge", "--abort"], capture_output=True, text=True, cwd=str(work_dir))
 
         # 3. Varsa legacy çalışma dalını merge et
-        calisma_var = subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{calisma_dali}"],
-            cwd=str(work_dir)
-        ).returncode == 0
-        if calisma_var:
+        if _dal_var_mi(work_dir, calisma_dali):
             merge_msg = f"merge: {calisma_dali} canlıya dağıtıldı (onaylandı)"
-            subprocess.run(
-                ["git", "merge", "--no-ff", "-X", "theirs", calisma_dali, "-m", merge_msg],
-                capture_output=True, text=True, cwd=str(work_dir)
-            )
+            _guvenli_merge(work_dir, calisma_dali, merge_msg, no_ff=True)
 
         # 4. Remote'a push et
         c4 = subprocess.run(["git", "push", "origin", ana_dal], capture_output=True, text=True, cwd=str(work_dir))
@@ -632,7 +792,7 @@ def canliya_dagit_hepsi(cwd: Path | None = None) -> dict:
             "kapatilan_issuelar": issue_sonuc.get("kapatilanlar", [])
         }
     finally:
-        subprocess.run(["git", "checkout", "-q", calisma_dali], capture_output=True, text=True, cwd=str(work_dir))
+        _onceki_dala_don(work_dir, onceki_dal or calisma_dali, ana_dal, silinen_dallar=set(birlestirilen_dallar))
         if stashed:
             _calisma_dizinini_geri_yukle(work_dir)
 
