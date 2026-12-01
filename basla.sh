@@ -39,7 +39,9 @@
 #   ./basla.sh --atla [S1-T2]          görevi atla (id yoksa koşan/sıradaki)
 #   ./basla.sh --atla S1-T2 --force    çağrıyı anında kesip atla
 #
-#   Motor değiştirme (kota dolunca başka AI'a geçmek için):
+#   Motor değiştirme (kota dolunca başka AI'a geçmek veya model seçmek için):
+#   ./basla.sh --modeller [backend]             güncel modelleri canlı listele ve doğrula
+#   ./basla.sh --model <model> [backend]        varsayılan modeli kaydet ('auto' = dinamik)
 #   ./basla.sh --motor                          override listesi + kota önerisi
 #   ./basla.sh --motor S23-T1 claude [model]    görevin motorunu değiştir
 #   ./basla.sh --motor S23 devin                sprint'in tüm görevlerine uygulanır
@@ -524,17 +526,26 @@ try:
 except Exception:
     pass
 
-# ── Motor Önerisi (kota beklemesi) ───────────────────────────────────────────
+# ── Motor Önerisi (kota beklemesi veya silinmiş model) ────────────────────────
 try:
     import studio_board as B
     o = B.motor_oneri_oku()
     if o:
-        alt = ", ".join(o.get("alternatifler") or []) or "—"
-        print(f"\n  {YELLOW}⚠  {o['backend']} kotası bekleniyor{NC} "
-              f"{DIM}({o.get('hedef') or 'aktif görev'}){NC}")
-        print(f"     {DIM}{o.get('reason','')[:80]}{NC}")
-        print(f"  {CYAN}   Alternatif: {alt} → örn. ./basla.sh --motor "
-              f"{o.get('hedef') or '<görev>'} {(o.get('alternatifler') or ['claude'])[0]}{NC}")
+        if o.get("tur") == "gecersiz_model":
+            on_ids = [m["id"] if isinstance(m, dict) else str(m)
+                      for m in (o.get("oneriler") or [])[:4]]
+            ilk = on_ids[0] if on_ids else "<model>"
+            print(f"\n  {YELLOW}⚠  {o.get('backend', 'AI')} modeli artık mevcut değil: "
+                  f"{o.get('model', '?')}{NC} {DIM}({o.get('hedef') or 'genel'}){NC}")
+            if on_ids:
+                print(f"  {CYAN}   Önerilen: {', '.join(on_ids)} → ./basla.sh --model {ilk} {o.get('backend', 'agy')}{NC}")
+        else:
+            alt = ", ".join(o.get("alternatifler") or []) or "—"
+            print(f"\n  {YELLOW}⚠  {o['backend']} kotası bekleniyor{NC} "
+                  f"{DIM}({o.get('hedef') or 'aktif görev'}){NC}")
+            print(f"     {DIM}{o.get('reason','')[:80]}{NC}")
+            print(f"  {CYAN}   Alternatif: {alt} → örn. ./basla.sh --motor "
+                  f"{o.get('hedef') or '<görev>'} {(o.get('alternatifler') or ['claude'])[0]}{NC}")
 except Exception:
     pass
 
@@ -568,6 +579,25 @@ PYEOF
       shift
       $PY studio_board.py motor "$@"
       exit 0 ;;
+  --modeller)
+      shift
+      if [ $# -gt 0 ] && [[ "${1:-}" != --* ]]; then
+        _B="$1"; shift
+        $PY scripts/modeller.py --backend "$_B" "$@"
+      else
+        $PY scripts/modeller.py "$@"
+      fi
+      exit $? ;;
+  --model)
+      shift
+      if [ $# -lt 1 ]; then
+        echo "Kullanım: ./basla.sh --model <model_id|auto> [agy|claude|devin]"
+        exit 1
+      fi
+      _M="$1"; shift
+      _B="${1:-${STUDIO_BACKEND:-agy}}"
+      $PY scripts/modeller.py --backend "$_B" --sec "$_M"
+      exit $? ;;
   --oncelik|--sira|--sprint-sira|--gec|--atla)
       $PY - "$@" <<'PYEOF'
 import sys
@@ -772,6 +802,22 @@ else
     grn "✓ agy bulundu ($AGY_EXE)"
   else
     red "✗ agy bulunamadı. Lütfen Antigravity CLI'nın kurulu olduğundan emin olun (~/.local/bin/agy)"; HATA=1
+  fi
+fi
+
+# Dinamik model doğrulaması: ayarlı model sağlayıcı listesinden silinmişse öner ve seçtir (#392)
+if [ "$HATA" = "0" ]; then
+  _MOD_ARGS=(--backend "$STUDIO_BACKEND" --kontrol)
+  if [ "$SADECE_KONTROL" != "1" ] && [ -t 0 ]; then
+    _MOD_ARGS+=(--etkilesimli)
+  fi
+  if ! STUDIO_AGY_BIN="${AGY_EXE:-${STUDIO_AGY_BIN:-}}" STUDIO_DEVIN_BIN="${DEVIN_EXE:-${STUDIO_DEVIN_BIN:-}}" \
+       $PY scripts/modeller.py "${_MOD_ARGS[@]}"; then
+    if [ "$SADECE_KONTROL" = "1" ]; then
+      ylw "! Ayarlı model artık mevcut değil (yukarıdaki önerilerden birini './basla.sh --model <id>' ile seçebilirsiniz)"
+    else
+      ylw "! Ayarlı model listede bulunamadı — koşucu açılışta panelden veya './basla.sh --model <id>' ile seçim bekleyecek"
+    fi
   fi
 fi
 

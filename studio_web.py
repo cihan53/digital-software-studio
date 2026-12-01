@@ -100,6 +100,7 @@ def durum_ozeti() -> dict:
         "studio_guncelleme": None,
         "motor_oneri": None,
         "motor_override": [],
+        "model_durumu": None,
         "onay_bekliyor": None,
     }
     try:
@@ -123,6 +124,24 @@ def durum_ozeti() -> dict:
     try:
         out["motor_oneri"] = B.motor_oneri_oku()
         out["motor_override"] = B.motor_list()
+    except Exception:
+        pass
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import modeller as MOD
+        md = MOD.aktif_konfigurasyon_denetle(kok=ROOT, zorla=False)
+        out["model_durumu"] = {
+            "backend": md.get("backend", "agy"),
+            "mevcut_model": md.get("mevcut_model", ""),
+            "cozumlenen": md.get("cozumlenen", ""),
+            "ayar_kaynagi": md.get("ayar_kaynagi", ""),
+            "gecerli": bool(md.get("gecerli", True)),
+            "dinamik": bool(md.get("dinamik", False)),
+            "bilinmiyor": bool(md.get("bilinmiyor", False)),
+            "neden": md.get("neden", ""),
+            "oneriler": (md.get("oneriler") or [])[:6],
+            "mevcut_modeller": (md.get("mevcut_modeller") or [])[:80],
+        }
     except Exception:
         pass
     try:
@@ -585,10 +604,16 @@ def kontrol(body: dict) -> dict:
         return {"ok": True, "mesaj": f"{len(hedefler)} görev tekrar sıraya alındı."}
     if aks == "motor":
         hedef = (body.get("hedef") or "").strip()
-        ok, msg = B.set_motor(hedef, body.get("backend") or None,
-                              body.get("model") or None,
-                              body.get("effort") or None)
+        backend = (body.get("backend") or "").strip().lower() or None
+        model = (body.get("model") or "").strip() or None
+        effort = (body.get("effort") or "").strip() or None
+        if hedef.upper() in ("", "GENEL") and backend:
+            ok, msg = B.varsayilan_model_ayarla(backend, model, effort)
+        else:
+            ok, msg = B.set_motor(hedef, backend, model, effort)
         if ok:
+            B.motor_oneri_temizle()
+            B.clear("model_secimi_bekliyor")
             B.request("reload", kaynak="web")
         return {"ok": ok, "mesaj": msg}
     if aks == "motor_temizle":
@@ -948,6 +973,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, **KU.getir(ROOT, zorla=q.get("yenile", [""])[0] == "1")})
             except Exception as e:
                 return self._json({"ok": False, "mesaj": str(e)}, 500)
+        if path == "/api/modeller":
+            try:
+                sys.path.insert(0, str(ROOT / "scripts"))
+                import modeller as MOD
+                yenile = q.get("yenile", [""])[0] == "1"
+                b = (q.get("backend", [""])[0] or "").strip().lower()
+                if b:
+                    veri = MOD.modelleri_getir(b, kok=ROOT, zorla=yenile)
+                    denetim = MOD.aktif_konfigurasyon_denetle(b, kok=ROOT, zorla=False)
+                    return self._json({"ok": True, **veri, "denetim": denetim})
+                return self._json({"ok": True, **MOD.tum_katalog(kok=ROOT, zorla=yenile)})
+            except Exception as e:
+                return self._json({"ok": False, "mesaj": str(e)}, 500)
         if path == "/api/fazlar":
             try:
                 import karar_verici_triage as KVT
@@ -1046,6 +1084,54 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/kontrol":
             try:
                 return self._json(kontrol(body))
+            except Exception as e:
+                return self._json({"ok": False, "mesaj": str(e)}, 500)
+
+        if path == "/api/modeller/sec":
+            hata = self._yazma_guvenligi()
+            if hata:
+                return
+            try:
+                sys.path.insert(0, str(ROOT / "scripts"))
+                import modeller as MOD
+                backend = (body.get("backend") or "agy").strip().lower()
+                model = (body.get("model") or "").strip()
+                hedef = (body.get("hedef") or "").strip()
+                effort = (body.get("effort") or "").strip() or None
+                ozel = bool(body.get("ozel"))
+                if model and model.lower() not in ("auto", "varsayilan", "default") and not ozel:
+                    d = MOD.model_dogrula(backend, model, kok=ROOT, zorla=False)
+                    if not d.get("gecerli") and not d.get("bilinmiyor"):
+                        return self._json({
+                            "ok": False,
+                            "mesaj": d.get("neden") or f"Geçersiz model: {model}",
+                            "oneriler": d.get("oneriler") or [],
+                        }, 400)
+                    model = d.get("cozumlenen") or model
+                if not hedef or hedef.upper() in ("GENEL", "VARSAYILAN") or hedef.upper().startswith("VARSAYILAN_"):
+                    ok, msg = B.varsayilan_model_ayarla(backend, model, effort)
+                else:
+                    ok, msg = B.set_motor(hedef, backend, model or None, effort)
+                if ok:
+                    B.motor_oneri_temizle()
+                    B.clear("model_secimi_bekliyor")
+                    # Silinmiş model nedeniyle FAILED olmuş görevleri istenirse tekrar sıraya al
+                    if body.get("tekrar_dene"):
+                        try:
+                            board = B.load()
+                            degisti = False
+                            for _, t in B.all_tasks(board):
+                                if t.get("status") == B.FAILED and MOD.gecersiz_model_hatasi_mi(t.get("note") or ""):
+                                    t["status"] = B.TODO
+                                    t["note"] = ""
+                                    degisti = True
+                            if degisti:
+                                B.refresh(board)
+                                B.save(board)
+                        except Exception:
+                            pass
+                    B.request("reload", kaynak="web")
+                return self._json({"ok": ok, "mesaj": msg, "backend": backend, "model": model})
             except Exception as e:
                 return self._json({"ok": False, "mesaj": str(e)}, 500)
 

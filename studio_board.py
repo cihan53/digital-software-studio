@@ -1487,6 +1487,7 @@ def control_state() -> dict:
         "reload": is_set("reload"),
         "referans_bekliyor": value_of("referans_bekliyor"),
         "limit_bekliyor": value_of("limit_bekliyor"),
+        "model_secimi_bekliyor": value_of("model_secimi_bekliyor"),
         "faz_kapanis_engeli": value_of("faz_kapanis_engeli"),
     }
 
@@ -1498,7 +1499,40 @@ MOTOR_BACKENDS = ("agy", "devin", "claude")
 MOTOR_ONERI_DOSYA = CONTROL_DIR / "motor_oneri.json"
 # Sprint/görev tablolarında satır aranmadan kabul edilen rezerve hedefler.
 # SOHBET: müşteri sohbet odası temsilcisi (scripts/musteri_temsilcisi.py).
-MOTOR_OZEL_HEDEFLER = ("SOHBET",)
+# GENEL / VARSAYILAN_<BACKEND>: proje geneli varsayılan model seçimi (#392).
+MOTOR_OZEL_HEDEFLER = ("SOHBET", "GENEL", "VARSAYILAN_AGY", "VARSAYILAN_CLAUDE", "VARSAYILAN_DEVIN")
+
+
+def varsayilan_model_hedef(backend: str) -> str:
+    return f"VARSAYILAN_{(backend or 'agy').strip().upper()}"
+
+
+def varsayilan_model_al(backend: str) -> str:
+    """Backend için DB'de kayıtlı varsayılan model varsa döner (yoksa boş)."""
+    b = (backend or "agy").strip().lower()
+    if b not in MOTOR_BACKENDS:
+        return ""
+    ov = motor_override_hedef(varsayilan_model_hedef(b))
+    if ov.get("model"):
+        return ov["model"]
+    genel = motor_override_hedef("GENEL")
+    if genel.get("model") and (not genel.get("backend") or genel["backend"] == b):
+        return genel["model"]
+    return ""
+
+
+def varsayilan_model_ayarla(backend: str, model: str | None = None,
+                            effort: str | None = None) -> tuple[bool, str]:
+    """Backend için proje geneli varsayılan modeli kaydeder (boş/'auto' = dinamik varsayılana dön)."""
+    b = (backend or "agy").strip().lower()
+    if b not in MOTOR_BACKENDS:
+        return False, f"Geçersiz backend '{b}'. Geçerli: {', '.join(MOTOR_BACKENDS)}"
+    hedef = varsayilan_model_hedef(b)
+    m = (model or "").strip()
+    if not m or m.lower() in ("auto", "varsayilan", "default"):
+        clear_motor(hedef)
+        return True, f"{b} varsayılan modeli dinamik seçime döndürüldü."
+    return set_motor(hedef, b, m, effort)
 
 
 def set_motor(hedef_id: str, backend: str = None, model: str = None,
@@ -1609,15 +1643,24 @@ def motor_list() -> list[dict]:
 
 
 def motor_oneri_yaz(backend: str, model: str, hedef: str, reason: str,
-                    alternatifler: list):
-    """Kota beklemesi sürerken alternatif motor önerisini yayınlar."""
+                    alternatifler: list, *, tur: str = "kota",
+                    oneriler: list | None = None,
+                    mevcut_modeller: list | None = None):
+    """Kota beklemesi veya geçersiz/silinmiş model durumunda panel/CLI önerisi yayınlar."""
     try:
         CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-        MOTOR_ONERI_DOSYA.write_text(json.dumps({
+        oneri_listesi = list(oneriler or [])
+        veri = {
+            "tur": tur or "kota",
             "backend": backend, "model": model, "hedef": hedef,
-            "reason": reason[:200], "alternatifler": alternatifler,
+            "reason": (reason or "")[:300], "alternatifler": list(alternatifler or []),
+            "oneriler": oneri_listesi[:8],
+            "onerilen": (oneri_listesi[0]["id"] if oneri_listesi and isinstance(oneri_listesi[0], dict)
+                         else (oneri_listesi[0] if oneri_listesi else "")),
+            "mevcut_modeller": list(mevcut_modeller or [])[:80],
             "zaman": datetime.now().isoformat(timespec="seconds"),
-        }, ensure_ascii=False), encoding="utf-8")
+        }
+        MOTOR_ONERI_DOSYA.write_text(json.dumps(veri, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
 
@@ -1977,9 +2020,18 @@ def _motor_cli(args) -> int:
                       f"{r['model'] or '-'} / {r['effort'] or '-'}")
         oneri = motor_oneri_oku()
         if oneri:
-            print(f"\n⚠ {oneri['backend']} kotası bekleniyor "
-                  f"({oneri.get('hedef', '?')}) — alternatifler: "
-                  f"{', '.join(oneri.get('alternatifler', []))}")
+            if oneri.get("tur") == "gecersiz_model":
+                on_ids = [m["id"] if isinstance(m, dict) else str(m)
+                          for m in (oneri.get("oneriler") or [])[:4]]
+                print(f"\n⚠ {oneri['backend']} modeli artık mevcut değil: "
+                      f"{oneri.get('model', '?')} ({oneri.get('hedef') or 'genel'})")
+                if on_ids:
+                    print(f"  Önerilen modeller: {', '.join(on_ids)}")
+                    print(f"  Seçmek için: ./basla.sh --model {on_ids[0]} {oneri['backend']}")
+            else:
+                print(f"\n⚠ {oneri['backend']} kotası bekleniyor "
+                      f"({oneri.get('hedef', '?')}) — alternatifler: "
+                      f"{', '.join(oneri.get('alternatifler', []))}")
         return 0
     else:
         ok, msg = set_motor(args.hedef, args.backend, args.model, args.effort)

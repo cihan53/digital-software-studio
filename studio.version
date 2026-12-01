@@ -36,6 +36,7 @@
     "scripts/kontrol_noktasi.py",
     "scripts/referans_sistem.py",
     "scripts/kullanim.py",
+    "scripts/modeller.py",
     "scripts/gozlem.py",
     "scripts/birim_envanteri.py",
     "scripts/koruma_kontrol.py",

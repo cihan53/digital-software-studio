@@ -80,15 +80,28 @@ def update_banner() -> list[str]:
 
 
 def motor_banner() -> list[str]:
-    """Kota beklemesi sürüyorsa alternatif motor öneri satırı döndürür."""
+    """Kota beklemesi veya geçersiz/silinmiş model öneri satırını döndürür."""
     try:
         o = B.motor_oneri_oku()
     except Exception:
         o = None
     if not o:
         return []
-    alt = ", ".join(o.get("alternatifler") or [])
     hedef = o.get("hedef") or "<görev>"
+    if o.get("tur") == "gecersiz_model":
+        on_ids = [m["id"] if isinstance(m, dict) else str(m)
+                  for m in (o.get("oneriler") or [])[:4]]
+        ilk = on_ids[0] if on_ids else "<model>"
+        satirlar = [
+            f"{YELLOW}⚠ {o.get('backend', 'AI')} modeli artık mevcut değil: {o.get('model', '?')}{RESET} "
+            f"{DIM}({hedef}){RESET}",
+        ]
+        if on_ids:
+            satirlar.append(f"  {CYAN}Önerilen: {', '.join(on_ids)} → ./basla.sh --model {ilk} {o.get('backend', 'agy')}{RESET}")
+        else:
+            satirlar.append(f"  {CYAN}Modelleri görmek için: ./basla.sh --modeller {o.get('backend', 'agy')}{RESET}")
+        return satirlar
+    alt = ", ".join(o.get("alternatifler") or [])
     onerilen = (o.get("alternatifler") or ["claude"])[0]
     return [f"{YELLOW}⚠ {o['backend']} kotası bekleniyor{RESET} "
             f"{DIM}({hedef}) — alternatif: {alt or '—'}{RESET}",

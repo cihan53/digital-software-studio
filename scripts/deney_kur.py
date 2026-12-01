@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 KOLLAR = {
     "claude": {"backend": "claude", "model": "sonnet", "model_env": "STUDIO_CLAUDE_MODEL"},
-    "gemini": {"backend": "agy", "model": "gemini-3.8-flash-high", "model_env": "STUDIO_AGY_MODEL"},
+    "gemini": {"backend": "agy", "model": "", "model_env": "STUDIO_AGY_MODEL"},
     "devin": {"backend": "devin", "model": "", "model_env": "STUDIO_DEVIN_MODEL"},
 }
 FRAMEWORK_URL = "https://github.com/cihan53/digital-software-studio.git"
