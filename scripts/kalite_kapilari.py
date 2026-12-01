@@ -52,8 +52,14 @@ KORUMA_REF_RE = __import__("re").compile(
 # Bu dosyalar değiştiğinde dev/prod ortam eşliği riski doğar → smoke gate.
 CONFIG_PATTERNS = (
     "nuxt.config", "vite.config", "next.config", ".htaccess",
-    "docker-compose", "Dockerfile", "package.json", ".env",
+    "robots.txt", "docker-compose", "Dockerfile", "package.json", ".env",
     "nginx", "proxy", "Caddyfile", "wrangler.toml", "vercel.json",
+)
+
+# Teknik SEO bütünlük kapısını tetikleyen dosyalar.
+SEO_PATTERNS = (
+    ".htaccess", "robots.txt", "nuxt.config", "next.config",
+    "seo-html", "sitemap",
 )
 
 # Fix + test eşleştirme: değişen dosyalarda bunlardan biri olmalı.
@@ -180,21 +186,39 @@ def _http_check(chk: dict) -> str | None:
     """None = geçti, str = hata mesajı."""
     url = chk["url"]
     req = urllib.request.Request(url, headers={"User-Agent": "studio-smoke/1.0"})
+    headers: dict[str, str] = {}
     try:
         with urllib.request.urlopen(req, timeout=chk.get("timeout", 8)) as res:
             status = res.status
+            headers = {k.lower(): v for k, v in res.headers.items()}
             body = res.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         status = e.code
-        body = ""
+        headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        body = e.read().decode("utf-8", errors="replace") if e.fp else ""
     except Exception as e:
         return f"istek başarısız: {e}"
 
     expect = chk.get("status", 200)
     if status != expect:
         return f"HTTP {status} (beklenen {expect})"
-    if "contains" in chk and chk["contains"] not in body:
-        return f"gövde '{chk['contains']}' içermiyor"
+    if "contains" in chk:
+        needles = [chk["contains"]] if isinstance(chk["contains"], str) else list(chk["contains"])
+        for needle in needles:
+            if needle not in body:
+                return f"gövde '{needle}' içermiyor"
+    if "not_contains" in chk:
+        forbids = [chk["not_contains"]] if isinstance(chk["not_contains"], str) else list(chk["not_contains"])
+        for forbid in forbids:
+            if forbid in body:
+                return f"gövde yasak '{forbid}' içeriyor"
+    if "min_length" in chk and len(body) < int(chk["min_length"]):
+        return f"gövde çok kısa ({len(body)} < {chk['min_length']})"
+    if "header_contains" in chk and isinstance(chk["header_contains"], dict):
+        for h_key, h_val in chk["header_contains"].items():
+            actual = headers.get(str(h_key).lower(), "")
+            if str(h_val).lower() not in actual.lower():
+                return f"başlık '{h_key}' beklenen '{h_val}' değerini içermiyor (gerçek: '{actual}')"
     if "json_type" in chk:
         try:
             data = json.loads(body)
@@ -753,6 +777,142 @@ def kaynak_degisti_mi(task: dict, files: list[str]) -> bool | None:
 
 
 # ---------------------------------------------------------------------------
+# Kapı 5: Teknik SEO Bütünlüğü (statik/deterministik denetim, LLM'siz)
+# ---------------------------------------------------------------------------
+
+def touches_seo(files: list[str]) -> list[str]:
+    low = {f.replace("\\", "/").lower(): f for f in files}
+    return [orig for lf, orig in low.items()
+            if any(p.lower() in lf for p in SEO_PATTERNS)]
+
+
+def _seo_dosyalari_bul() -> list[str]:
+    """Projedeki bilinen SEO yapılandırma dosyalarını tarar."""
+    bulunan: list[str] = []
+    skip = {".git", "node_modules", ".nuxt", ".output", "dist", ".venv", "__pycache__"}
+    for taban in (WORKSPACE, ROOT):
+        if not taban.exists():
+            continue
+        duzey = [taban]
+        for _ in range(5):
+            yeni = []
+            for d in duzey:
+                try:
+                    entries = list(d.iterdir())
+                except OSError:
+                    continue
+                for p in entries:
+                    if p.name in skip or p.is_symlink():
+                        continue
+                    if p.is_file():
+                        nl = p.name.lower()
+                        if nl in (".htaccess", "robots.txt", "nuxt.config.ts", "nuxt.config.js"):
+                            try:
+                                rel = str(p.relative_to(ROOT)).replace("\\", "/")
+                                if rel not in bulunan:
+                                    bulunan.append(rel)
+                            except ValueError:
+                                pass
+                    elif p.is_dir():
+                        yeni.append(p)
+            duzey = yeni
+    return sorted(bulunan)
+
+
+def seo_butunluk_hatalari(files: list[str] | None = None) -> list[str]:
+    """Teknik SEO kritik ihlallerini (LLM'siz) yakalar.
+
+    Denetlenen kırılmaz kurallar:
+    1. .htaccess: Kök URL (/) isteği /200.html boş SPA kabuğuna düşmemelidir.
+    2. .htaccess: Dinamik 2-segment istasyon/detay kuralı varsa il rehberi
+       (sarj-istasyonlari) ondan önce yakalanmalıdır.
+    3. robots.txt: `Disallow: /api/` yasaktır (Googlebot JS render sırasında
+       API verisini çekemez; indeksleme engeli için X-Robots-Tag: noindex kullanılır).
+    4. nuxt.config.*: `app.head.htmlAttrs.lang` tanımlı olmalıdır (<html lang>).
+    """
+    hedefler = _seo_dosyalari_bul() if files is None else files
+    hatalar: list[str] = []
+
+    for f in hedefler:
+        rel = f.replace("\\", "/")
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        name = p.name.lower()
+
+        if name == ".htaccess":
+            active_lines = [
+                ln.strip() for ln in text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            active_joined = "\n".join(active_lines)
+
+            # Kural 1: /200.html fallback kök (/) isteğini yutmasın
+            has_200_catchall = bool(
+                re.search(r"RewriteRule\s+\^\(\.\*\)\$\s+/200\.html", active_joined)
+                or re.search(r"RewriteRule\s+\.\*\s+/200\.html", active_joined)
+            )
+            if has_200_catchall:
+                idx_root = active_joined.find("RewriteRule ^$ /index.html")
+                idx_200 = active_joined.find("/200.html")
+                root_excluded = bool(
+                    re.search(r"RewriteCond\s+%\{REQUEST_URI\}\s+!\^/\$", active_joined)
+                    or (idx_root != -1 and idx_root < idx_200)
+                )
+                if not root_excluded:
+                    hatalar.append(
+                        f"{rel}: .htaccess kök URL (/) isteğini /index.html yerine /200.html "
+                        "boş SPA kabuğuna düşürüyor — /200.html öncesinde `RewriteRule ^$ /index.html [L]` zorunludur"
+                    )
+
+            # Kural 2: 2-segment genel istasyon kuralı /<il>/sarj-istasyonlari rotasını yutmasın
+            has_station_catchall = "seo-html/station/" in active_joined
+            has_region_routes = "sarj-istasyonlari" in active_joined
+            if has_station_catchall and has_region_routes:
+                idx_station = active_joined.find("seo-html/station/")
+                idx_city = active_joined.find("seo-html/city/")
+                city_excluded = bool(
+                    re.search(r"sarj-istasyonlari", active_joined[:idx_station])
+                    and (idx_city != -1 and idx_city < idx_station
+                         or re.search(r"RewriteCond[^\n]*sarj-istasyonlari", active_joined[:idx_station]))
+                )
+                if not city_excluded:
+                    hatalar.append(
+                        f"{rel}: genel 2-segment seo-html/station kuralı `/<il>/sarj-istasyonlari` "
+                        "sayfalarını yakalayıp 404 üretebilir — il kuralı (seo-html/city) önce gelmelidir"
+                    )
+
+        elif name == "robots.txt":
+            for ln in text.splitlines():
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if re.match(r"(?i)^Disallow\s*:\s*/api/?(\s|$)", stripped):
+                    hatalar.append(
+                        f"{rel}: robots.txt içinde `Disallow: /api/` var — Googlebot JS render "
+                        "sırasında API verisini çekemez; indeksleme engeli için API yanıtlarında "
+                        "`X-Robots-Tag: noindex` kullanılmalıdır"
+                    )
+                    break
+
+        elif name in ("nuxt.config.ts", "nuxt.config.js"):
+            if re.search(r"\bhead\s*:\s*\{", text):
+                has_lang = bool(
+                    re.search(r"htmlAttrs\s*:\s*\{[^}]*\blang\s*:", text, re.S)
+                )
+                if not has_lang:
+                    hatalar.append(
+                        f"{rel}: app.head.htmlAttrs.lang eksik (<html lang=\"...\"> tanımlanmalıdır)"
+                    )
+
+    return hatalar
+
+
+# ---------------------------------------------------------------------------
 # Birleşik görev kapısı — engine bunu çağırır
 # ---------------------------------------------------------------------------
 
@@ -837,6 +997,19 @@ def gorev_kapilari(task: dict, pre_snapshot: set[str]) -> list[str]:
             uyarilari_dosyaya_yaz(task.get("id", "?"), bsz)
             notes.append(f"derleme başarısız (betik {len(bsz)})")
 
+    # 3c) Teknik SEO bütünlük kapısı (.htaccess, robots.txt, nuxt.config vb.)
+    seo_files = touches_seo(files)
+    if seo_files:
+        seo_err = seo_butunluk_hatalari(seo_files)
+        if seo_err:
+            print(f"   ⚠️  [SEO KAPISI] {len(seo_err)} teknik SEO ihlali tespit edildi:")
+            for f_ in seo_err[:6]:
+                print(f"         - {f_}")
+            uyarilari_dosyaya_yaz(task.get("id", "?"), seo_err)
+            notes.append(f"seo başarısız ({len(seo_err)})")
+        else:
+            print(f"         ✅ Teknik SEO bütünlük kapısı geçti ({len(seo_files)} dosya)")
+
     # 4) Develop çıktısı doğrulaması — kaynak dosya değiştiyse kod çalışmalı
     src_files = [f for f in files
                  if f.replace("\\", "/").startswith("workspace/src/")]
@@ -906,6 +1079,14 @@ def _cli_hijyen() -> int:
     return 1 if bulgu else 0
 
 
+def _cli_seo(files: list[str]) -> int:
+    findings = seo_butunluk_hatalari(files if files else None)
+    for f_ in findings:
+        print(f"  ⚠️  {f_}")
+    print(f"seo bütünlük denetimi: {len(findings)} bulgu")
+    return 1 if findings else 0
+
+
 def main():
     import argparse
     p = argparse.ArgumentParser(description="Deterministik kalite kapıları")
@@ -913,6 +1094,7 @@ def main():
     sub.add_parser("smoke")
     r = sub.add_parser("regresyon"); r.add_argument("files", nargs="*")
     t = sub.add_parser("test-eslestirme"); t.add_argument("files", nargs="*")
+    s = sub.add_parser("seo"); s.add_argument("files", nargs="*")
     sub.add_parser("snapshot")
     sub.add_parser("hijyen")
     d = sub.add_parser("degisenler"); d.add_argument("snapshot_file")
@@ -924,6 +1106,8 @@ def main():
         sys.exit(_cli_regresyon(args.files))
     if args.cmd == "test-eslestirme":
         sys.exit(_cli_test_eslestirme(args.files))
+    if args.cmd == "seo":
+        sys.exit(_cli_seo(args.files))
     if args.cmd == "snapshot":
         print("\n".join(sorted(porcelain_snapshot())))
         return

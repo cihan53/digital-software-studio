@@ -96,6 +96,20 @@ regresyon taraması, fix+test eşleştirmesi, smoke checklist
   komutları koşturulabilir:
   `{"checks": [{"name": "...", "command": "npx vue-tsc --noEmit",
    "cwd": "workspace/src/frontend", "timeout_s": 180}]}`
+- **Teknik SEO Bütünlük Kapısı (`scripts/kalite_kapilari.py seo`):**
+  `.htaccess`, `robots.txt`, `nuxt.config.*`, `next.config.*`, `seo-html` veya
+  `sitemap` dosyalarına dokunan her görevde otomatik koşar ve ihlal varsa
+  görevi `[SEO]` telafi talebine devreder:
+  - Kök URL (`/`) asla `/200.html` boş SPA kabuğuna düşmemelidir (`/index.html`
+    öncelikli sunulur).
+  - `robots.txt` içinde `Disallow: /api/` yasaktır (Googlebot JS render
+    sırasında API verisini çekemez; indeksleme engeli için API yanıtlarında
+    `X-Robots-Tag: noindex` kullanılır).
+  - `nuxt.config.*` içinde `app.head.htmlAttrs.lang` zorunludur.
+  - Genel 2-segmentli dinamik SEO kuralları özel rotaları (örn. il rehberleri)
+    yutmamalı, özel kurallar önce gelmelidir.
+  - `smoke_checklist.json` HTTP kontrolleri `not_contains`, `header_contains`
+    ve `min_length` alanlarını destekler.
 
 ---
 
