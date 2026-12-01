@@ -2432,6 +2432,23 @@ ENV_HYGIENE_RULE = """
   üret. Raporunda kod göstermek kodu uygulamak DEĞİLDİR; anlatılan ama
   yazılmayan düzeltme sistemde mevcut değildir."""
 
+# Saha gözlemi (elektriklioto #308): ajanlar .htaccess / robots.txt / nuxt.config
+# düzenlerken kök URL'yi boş SPA kabuğuna düşürüp, API'yi robots ile engelleyip
+# siteyi arama sonuçlarından fiilen silebiliyor. Kapı: kalite_kapilari.seo_butunluk_hatalari
+SEO_INTEGRITY_RULE = """
+
+--- TEKNİK SEO BÜTÜNLÜĞÜ KURALI (ZORUNLU — web projeleri) ---
+.htaccess, robots.txt, nuxt.config, sitemap veya seo-html dosyalarına dokunuyorsan:
+- Kök URL (/) her zaman SSR/prerender edilmiş /index.html sunmalı; /200.html (boş
+  SPA kabuğu) fallback'i köke ASLA düşmemeli (`RewriteRule ^$ /index.html [L]`).
+- robots.txt içine `Disallow: /api/` YAZMA: Googlebot JS render sırasında API'yi
+  çekemez. API indekslenmesin isteniyorsa yanıta `X-Robots-Tag: noindex` ekle.
+- Var olmayan sayfa HTTP 404 dönmeli (Soft 404 yasak); sitemap'e yalnız 200 dönen,
+  içerikli URL'ler girer.
+- <html lang> (htmlAttrs.lang), canonical ve tek görünür <h1> kaldırılamaz.
+- 2 segmentli genel catch-all kurallar özel rotaları (örn. /<il>/sarj-istasyonlari)
+  yutmamalı; özel kural genel kuraldan ÖNCE gelir."""
+
 SCOPE_EDIT_RULE = """
 --- KAPSAM DOKÜMANI DÜZENLEME KURALI ---
 Bu doküman KULLANICININ dokümanıdır, senin değil. Mevcut bölüm yapısını ve
@@ -3746,7 +3763,7 @@ def execute_task(org: dict, task: dict, sprint: dict, brief: str, board: dict,
     )
     # Geliştirme görevlerinde geçmiş düzeltmelerin korunması zorunludur.
     if task.get("phase") == "develop":
-        task_brief += REGRESSION_GUARD_RULE + ENV_HYGIENE_RULE
+        task_brief += REGRESSION_GUARD_RULE + ENV_HYGIENE_RULE + SEO_INTEGRITY_RULE
 
     if task.get("role") == "uat_auditor":
         if is_mobile_task(task):
@@ -3887,7 +3904,9 @@ def execute_task(org: dict, task: dict, sprint: dict, brief: str, board: dict,
                                ("kaynak uygulanmadı", "KAYNAK",
                                 "kaynak-uygulama doğrulaması"),
                                ("hijyen ihlali", "HİJYEN",
-                                "çalışma alanı hijyeni")):
+                                "çalışma alanı hijyeni"),
+                               ("seo başarısız", "SEO",
+                                "teknik SEO bütünlük kapısı")):
             if any(n.startswith(prefix) for n in gate_notes):
                 telafi_tid = _auto_talep_uat(task, "; ".join(gate_notes),
                                              kaynak=kw, neden=nd)
@@ -3899,7 +3918,7 @@ def execute_task(org: dict, task: dict, sprint: dict, brief: str, board: dict,
     # SKIPPED ile kapat: sprint bloklanmaz, telafi sprinti koşabilir.
     uat_devri = ("canlı UAT hata tespit edildi" in note
                  or any(n.startswith(("smoke başarısız", "derleme başarısız",
-                                      "kaynak uygulanmadı"))
+                                      "kaynak uygulanmadı", "seo başarısız"))
                         for n in gate_notes))
     if uat_devri:
         B.mark(board, task["id"], B.SKIPPED, note=note)
