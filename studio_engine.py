@@ -362,9 +362,11 @@ def _proje_backend() -> str:
 
 BACKEND = (os.getenv("STUDIO_BACKEND") or _proje_backend()).lower()
 ONLY_GEMINI = bool(os.getenv("STUDIO_ONLY_GEMINI") == "1")
-AGY_MODEL = os.getenv("STUDIO_AGY_MODEL", "gemini-3.8-flash-high")
+AGY_MODEL = os.getenv("STUDIO_AGY_MODEL", "")   # boş = agy models listesinden dinamik seçilir (#392)
 AGY_TIMEOUT = int(os.getenv("STUDIO_AGY_TIMEOUT", "1800"))
 AGY_CIKIS_TOLERANSI = int(os.getenv("STUDIO_AGY_CIKIS_TOLERANSI", "15"))      # yanıt JSON'u görüldükten sonra süreç çıkmazsa kesmeden önce beklenecek sn (#313)
+MODEL_OTOMATIK_GECIS = os.getenv("STUDIO_MODEL_OTOMATIK_GECIS", "0") == "1"   # 1: silinmiş modelde önerilen ilk modele otomatik geç (#392)
+MODEL_SECIM_BEKLE = int(os.getenv("STUDIO_MODEL_BEKLE", "1800"))              # silinmiş modelde panel/CLI seçimini bekleme süresi (sn); 0 = hemen hata ver (#392)
 # Devin AI arka ucu (devin CLI, -p print kipi; STUDIO_DEVIN_CLOUD=1 ile bulut oturumu).
 DEVIN_MODEL = os.getenv("STUDIO_DEVIN_MODEL", "")   # boş = hesap/CLI varsayılanı
 CLAUDE_MODEL = os.getenv("STUDIO_CLAUDE_MODEL", "sonnet")  # sonnet / opus / haiku
@@ -389,6 +391,19 @@ CALL_RETRY = int(os.getenv("STUDIO_CALL_RETRY", "2"))
 
 class CliStalledError(RuntimeError):
     """CLI süreci canlılık sinyali üretmeden asılı kaldı; çağrı tekrarlanabilir."""
+
+
+class InvalidModelError(RuntimeError):
+    """Ayarlı/seçilen model sağlayıcı listesinde artık bulunmuyor (#392)."""
+
+    def __init__(self, backend: str, model: str, message: str,
+                 oneriler: list | None = None,
+                 mevcut_modeller: list | None = None):
+        super().__init__(message)
+        self.backend = backend
+        self.model = model
+        self.oneriler = list(oneriler or [])
+        self.mevcut_modeller = list(mevcut_modeller or [])
 DEVIN_CLOUD = os.getenv("STUDIO_DEVIN_CLOUD", "0") == "1"
 DEVIN_PERMISSION_MODE = os.getenv("STUDIO_DEVIN_PERMISSION_MODE", "dangerous")
 EFFORT = os.getenv("STUDIO_EFFORT", "high")   # low | medium | high
@@ -625,29 +640,72 @@ def synthesize_role(org: dict, role_id: str) -> dict:
     return synthetic_agent
 
 
+def _modeller_mod():
+    """scripts/modeller.py modülünü tembel yükler."""
+    sp = str(ROOT / "scripts")
+    if sp not in sys.path:
+        sys.path.insert(0, sp)
+    import modeller as MOD  # noqa: E402
+    return MOD
+
+
+def _db_varsayilan_model(backend: str) -> str:
+    try:
+        return B.varsayilan_model_al(backend) or ""
+    except Exception:
+        return ""
+
+
+def _dinamik_agy_model(effort: str = "high", only_gemini: bool = False) -> str:
+    """agy için DB varsayılanı > env > canlı `agy models` dinamik varsayılanını döner."""
+    db_m = _db_varsayilan_model("agy")
+    if db_m:
+        return db_m
+    env_m = (os.getenv("STUDIO_AGY_MODEL") or AGY_MODEL or "").strip()
+    if env_m:
+        return env_m
+    try:
+        return _modeller_mod().varsayilan_model(
+            "agy", effort=effort or EFFORT, only_gemini=only_gemini or ONLY_GEMINI,
+            kok=ROOT, exe=find_exe("agy"))
+    except Exception:
+        return ""
+
+
 def resolve_engine(agent: dict, override: dict | None = None) -> tuple[str, str, str, list]:
     """Rolün motorunu belirler: (backend, model, effort, tools).
 
-    Rol org_chart'ta kendi "backend" değerini belirtebilir; belirtmezse
-    STUDIO_BACKEND / --backend ile seçilen genel backend kullanılır.
-    `override` (motor_override tablosu) görev/sprint bazında üstün gelir.
-    Desteklenen backend'ler: agy (Antigravity/Gemini), devin (Devin AI),
-    claude (Claude Code CLI).
+    Öncelik zinciri:
+      1. Görev/sprint/sohbet override'ı (motor_override tablosu)
+      2. DB proje varsayılanı (panel/CLI'dan seçilen VARSAYILAN_<BACKEND>)
+      3. Ortam değişkeni (STUDIO_AGY_MODEL / STUDIO_CLAUDE_MODEL / STUDIO_DEVIN_MODEL)
+      4. Rol tanımı (org_chart.json → model)
+      5. Sağlayıcı CLI'sından dinamik varsayılan (scripts/modeller.py)
     """
     override = override or {}
+    effort = override.get("effort") or agent.get("effort") or EFFORT
+
     if ONLY_GEMINI or os.getenv("STUDIO_ONLY_GEMINI") == "1":
         backend = "agy"
-        model = AGY_MODEL
-        if override and override.get("backend") == "agy" and override.get("model"):
+        db_m = _db_varsayilan_model("agy")
+        env_m = (os.getenv("STUDIO_AGY_MODEL") or AGY_MODEL or "").strip()
+        model = ""
+        if override and override.get("backend") in (None, "", "agy") and override.get("model"):
             model = override["model"]
-        elif agent.get("backend") == "agy" and agent.get("model"):
+        elif db_m:
+            model = db_m
+        elif env_m:
+            model = env_m
+        elif agent.get("backend") in (None, "", "agy") and agent.get("model"):
             model = agent["model"]
-        if any(k in (model or "").lower() for k in ("opus", "sonnet", "claude", "swe-", "gpt")):
-            model = AGY_MODEL
+        if any(k in (model or "").lower() for k in ("opus", "sonnet", "haiku", "claude", "swe-", "gpt")):
+            model = ""
+        if not model:
+            model = _dinamik_agy_model(effort, only_gemini=True)
         tools = agent.get("tools") or []
         if not isinstance(tools, list):
             raise ValueError(f"'{agent['id']}' rolünde 'tools' liste olmalı")
-        return (backend, model, override.get("effort") or agent.get("effort") or EFFORT, tools)
+        return (backend, model, effort, tools)
 
     backend = (override.get("backend") or agent.get("backend")
                or BACKEND or "agy").lower()
@@ -656,29 +714,28 @@ def resolve_engine(agent: dict, override: dict | None = None) -> tuple[str, str,
             f"'{agent['id']}' rolünde geçersiz backend '{backend}'. "
             f"Geçerli değerler: {', '.join(VALID_BACKENDS)}")
 
+    db_m = _db_varsayilan_model(backend)
     if backend == "devin":
-        # Devin kendi model isimlerini kullanır (ör. swe-2, opus, codex).
-        # Rol "devin_model" ile geçersiz kılabilir; aksi hâlde STUDIO_DEVIN_MODEL
-        # (boşsa CLI/hesap varsayılanı devreye girer).
-        model = override.get("model") or agent.get("devin_model") or DEVIN_MODEL
+        env_m = (os.getenv("STUDIO_DEVIN_MODEL") or DEVIN_MODEL or "").strip()
+        model = override.get("model") or db_m or env_m or agent.get("devin_model") or ""
     elif backend == "claude":
-        model = (override.get("model") or agent.get("claude_model")
-                 or agent.get("model") or CLAUDE_MODEL)
+        env_m = (os.getenv("STUDIO_CLAUDE_MODEL") or CLAUDE_MODEL or "").strip()
+        model = (override.get("model") or db_m or agent.get("claude_model")
+                 or agent.get("model") or env_m or "sonnet")
         # Rol modeli Gemini ismi taşıyorsa claude karşılığına düş.
-        if "gemini" in model.lower():
-            model = CLAUDE_MODEL
+        if "gemini" in (model or "").lower():
+            model = db_m or env_m or "sonnet"
     else:
-        model = override.get("model") or agent.get("model") or AGY_MODEL
-        # agy altında eski/geçersiz model isimlerini güncel 3.8 karşılığına eşle:
-        if "3.7" in model or "3.1" in model:
-            model = model.replace("3.7", "3.8").replace("3.1", "3.8")
-        if any(k in model.lower() for k in ("opus", "sonnet", "claude")):
-            model = "gemini-3.8-flash-high"
+        env_m = (os.getenv("STUDIO_AGY_MODEL") or AGY_MODEL or "").strip()
+        model = (override.get("model") or db_m or env_m
+                 or agent.get("model") or "")
+        if not model or model.strip().lower() in ("auto", "varsayilan", "default"):
+            model = _dinamik_agy_model(effort, only_gemini=False)
 
     tools = agent.get("tools") or []
     if not isinstance(tools, list):
         raise ValueError(f"'{agent['id']}' rolünde 'tools' liste olmalı")
-    return (backend, model, override.get("effort") or agent.get("effort") or EFFORT, tools)
+    return (backend, model, effort, tools)
 
 
 class CliResult:
@@ -955,8 +1012,30 @@ def _call_once(*args, **kwargs):
     raise RuntimeError("Anthropic API kesin olarak devre dışı bırakılmıştır. Tüm süreç Antigravity ile yürütülür.")
 
 
-# agy yalnızca low/medium/high kabul eder; üstteki seviyeler kırpılır.
-AGY_EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+AGY_EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+
+
+def _gecersiz_model_hatasi_uret(backend: str, model: str, raw_detail: str,
+                                effort: str = "", exe: str | None = None) -> InvalidModelError:
+    """CLI geçersiz model hatası döndüğünde canlı listeyi sorgulayıp önerili InvalidModelError üretir."""
+    oneriler: list = []
+    mevcut: list = []
+    try:
+        MOD = _modeller_mod()
+        d = MOD.model_dogrula(backend, model, kok=ROOT, zorla=True, exe=exe,
+                              effort=effort, only_gemini=(ONLY_GEMINI and backend == "agy"),
+                              hata_metni=raw_detail)
+        oneriler = d.get("oneriler") or []
+        mevcut = d.get("mevcut_modeller") or []
+    except Exception:
+        pass
+    oneri_str = ", ".join(m["id"] for m in oneriler[:4]) if oneriler else ""
+    ozet = f"{backend} modeli '{model}' artık mevcut değil (kaldırılmış veya adı değişmiş)."
+    if oneri_str:
+        ozet += f" Önerilen: {oneri_str} — Seçmek için: ./basla.sh --model {oneriler[0]['id']} {backend}"
+    else:
+        ozet += f" Detay: {raw_detail[:260]}"
+    return InvalidModelError(backend, model, ozet, oneriler=oneriler, mevcut_modeller=mevcut)
 
 
 def _call_agy(system_prompt: str, user_prompt: str, effort: str, model: str,
@@ -964,7 +1043,7 @@ def _call_agy(system_prompt: str, user_prompt: str, effort: str, model: str,
     """Antigravity CLI'yi print kipinde çalıştırır.
 
     1. agy'de --system-prompt olmadığından rol promptu kullanıcı mesajının başına etiketle eklenir.
-    2. Model adı effort içeriyorsa (ör. gemini-3.1-pro-high), ayrıca --effort argümanı eklenmez.
+    2. Model adı effort içeriyorsa (ör. gemini-4-neon-high), ayrıca --effort argümanı eklenmez.
     3. Rol araç (tools) istiyorsa --dangerously-skip-permissions bayrağıyla araç kullanımına izin verilir
        ve çalışma dizini proje kökü (ROOT) olur. Saf metin üreteçleri ise SCRATCH_DIR'de çalışır.
     """
@@ -972,11 +1051,9 @@ def _call_agy(system_prompt: str, user_prompt: str, effort: str, model: str,
     if not exe:
         sys.exit("[HATA] 'agy' bulunamadı. Lütfen Antigravity CLI'nın kurulu olduğundan emin olun (~/.local/bin/agy).")
 
-    # Model adı normalleştirme: agy artık 3.7/3.1 modellerini desteklemiyor; güncel 3.8'e yükselt:
-    if "3.7" in model or "3.1" in model:
-        model = model.replace("3.7", "3.8").replace("3.1", "3.8")
-    if not model or model.strip() == "":
-        model = AGY_MODEL
+    model = (model or "").strip()
+    if not model or model.lower() in ("auto", "varsayilan", "default"):
+        model = _dinamik_agy_model(effort, only_gemini=ONLY_GEMINI)
 
     merged = (
         f"<rol_tanimi>\n{system_prompt}\n</rol_tanimi>\n\n"
@@ -987,11 +1064,12 @@ def _call_agy(system_prompt: str, user_prompt: str, effort: str, model: str,
         "--output-format", "stream-json",
         "--disable-slash-commands",
         "--dangerously-skip-permissions",
-        "--model", model,
         "--print-timeout", f"{AGY_TIMEOUT}s",
     ]
+    if model:
+        cmd += ["--model", model]
 
-    if not model.endswith(("-low", "-medium", "-high", "-thinking")):
+    if not model or not model.endswith(("-low", "-medium", "-high", "-xhigh", "-max", "-thinking")):
         cmd += ["--effort", AGY_EFFORTS.get(effort, "high")]
     cmd.append(f"-p={merged}")
 
@@ -1167,7 +1245,15 @@ def _call_agy(system_prompt: str, user_prompt: str, effort: str, model: str,
         print(f"      [agy] yanıt tamamlandı veya idle kesildi; çıktı kurtarılıyor.", file=sys.stderr)
         rc = 0
     if rc != 0:
-        detail = (err or out or "").strip()[:500]
+        raw_detail = (err or out or "").strip()
+        try:
+            if _modeller_mod().gecersiz_model_hatasi_mi(raw_detail):
+                raise _gecersiz_model_hatasi_uret("agy", model, raw_detail, effort=effort, exe=exe)
+        except InvalidModelError:
+            raise
+        except Exception:
+            pass
+        detail = raw_detail[:500]
         raise RuntimeError(f"agy hata koduyla çıktı ({rc}): {detail}")
 
     data = nihai_sonuc.get("data")
@@ -1386,7 +1472,15 @@ def _call_devin(system_prompt: str, user_prompt: str, effort: str, model: str,
                          cost=0.0, usage={})
 
     if rc != 0:
-        detail = (err or out or "").strip()[:500]
+        raw_detail = (err or out or "").strip()
+        try:
+            if _modeller_mod().gecersiz_model_hatasi_mi(raw_detail):
+                raise _gecersiz_model_hatasi_uret("devin", model, raw_detail, effort=effort, exe=exe)
+        except InvalidModelError:
+            raise
+        except Exception:
+            pass
+        detail = raw_detail[:500]
         raise RuntimeError(f"devin hata koduyla çıktı ({rc}): {detail}")
 
     text = (out or "").strip()
@@ -1558,7 +1652,11 @@ WAIT_STEP = 20
 def is_limit_error(msg: str) -> bool:
     low = msg.lower()
     # Model seçim / parametre hataları kota hatası değildir; kota beklemesine sokulmamalı:
-    if any(k in low for k in ("not recognized as a known model", "invalid model selection", "unknown model")):
+    if any(k in low for k in (
+        "not recognized as a known model", "invalid model selection", "unknown model",
+        "model not found", "unsupported model", "no longer supported", "deprecated model",
+        "artık mevcut değil",
+    )):
         return False
     return any(pat in low for pat in LIMIT_PATTERNS)
 
@@ -1664,9 +1762,74 @@ def _motor_alternatifler(current: str) -> list[str]:
     return [b for b in VALID_BACKENDS if b != current and find_exe(b)]
 
 
+def _model_secimi_bekle(err: InvalidModelError, task_id: str = "") -> tuple[str, str] | None:
+    """Silinmiş/geçersiz modelde kullanıcının Web Panel veya CLI'dan yeni model seçmesini bekler (#392).
+
+    Kullanıcı yeni model/motor seçerse `(yeni_backend, yeni_model)` döner;
+    süre dolarsa None döner; durdurma/atlama gelirse RuntimeError/CallAborted yükseltir.
+    """
+    bekle_sn = MODEL_SECIM_BEKLE
+    if bekle_sn <= 0:
+        return None
+    onerilen = err.oneriler[0]["id"] if err.oneriler else ""
+    bilgi = {
+        "backend": err.backend,
+        "model": err.model,
+        "gorev": task_id,
+        "onerilen": onerilen,
+        "oneriler": err.oneriler[:6],
+    }
+    B.request("model_secimi_bekliyor", json.dumps(bilgi, ensure_ascii=False), kaynak="engine")
+    print(f"  [⏸ MODEL SEÇİMİ BEKLENİYOR] {err.backend} modeli '{err.model}' artık mevcut değil.", file=sys.stderr)
+    if onerilen:
+        print(f"      Önerilen: {', '.join(m['id'] for m in err.oneriler[:4])}", file=sys.stderr)
+        print(f"      Seçmek için Web Panel üst uyarı bandı veya: ./basla.sh --model {onerilen} {err.backend}", file=sys.stderr)
+
+    bitis = time.time() + bekle_sn
+    try:
+        while time.time() < bitis:
+            if B.is_set("stop"):
+                raise RuntimeError("Model seçimi beklenirken durdurma isteği alındı.")
+            if B.is_set("force") or B.is_set("goto") or B.value_of("skip"):
+                raise CallAborted("Model seçimi beklemesi sırasında kontrol isteği alındı.")
+            # 1) Görev/sprint özel override değişti mi?
+            if task_id:
+                try:
+                    ov = B.motor_override(task_id)
+                    yeni_b = (ov.get("backend") or err.backend).lower()
+                    yeni_m = (ov.get("model") or "").strip()
+                    if yeni_b != err.backend or (yeni_m and yeni_m.lower() != (err.model or "").lower()):
+                        B.motor_oneri_temizle()
+                        print(f"  [✓] Yeni motor/model seçildi ({ov.get('hedef')}): {yeni_b}/{yeni_m or 'varsayılan'}", file=sys.stderr)
+                        return yeni_b, yeni_m
+                except Exception:
+                    pass
+            # 2) Proje geneli backend varsayılanı değişti mi?
+            try:
+                yeni_vars = B.varsayilan_model_al(err.backend)
+                if yeni_vars and yeni_vars.lower() != (err.model or "").lower():
+                    B.motor_oneri_temizle()
+                    print(f"  [✓] Yeni varsayılan model seçildi: {err.backend}/{yeni_vars}", file=sys.stderr)
+                    return err.backend, yeni_vars
+                genel = B.motor_override_hedef("GENEL")
+                if genel.get("backend") and genel["backend"] != err.backend:
+                    B.motor_oneri_temizle()
+                    yeni_b = genel["backend"]
+                    yeni_m = genel.get("model") or ""
+                    print(f"  [✓] Genel motor değiştirildi: {yeni_b}/{yeni_m or 'varsayılan'}", file=sys.stderr)
+                    return yeni_b, yeni_m
+            except Exception:
+                pass
+            time.sleep(min(3.0, max(0.5, bitis - time.time())))
+    finally:
+        B.clear("model_secimi_bekliyor")
+    return None
+
+
 def query_claude(system_prompt: str, user_prompt: str,
                  backend: str, model: str, base_effort: str,
-                 trace_meta: dict, tools: list | None = None) -> str:
+                 trace_meta: dict, tools: list | None = None,
+                 model_bekle: bool = False) -> str:
     """Seçilen backend (agy / devin / claude) üzerinden modeli çalıştırıp yanıtı döndürür."""
     meta = dict(trace_meta, effort=base_effort, started_at=time.time(),
                 prompt_chars=len(system_prompt) + len(user_prompt))
@@ -1679,6 +1842,28 @@ def query_claude(system_prompt: str, user_prompt: str,
     try:
         while True:
             try:
+                # Ön doğrulama: ayarlı model sağlayıcı listesinden silinmişse çağrı öncesi yakala (#392)
+                if backend in ("agy", "devin") and model:
+                    try:
+                        MOD = _modeller_mod()
+                        dogr = MOD.model_dogrula(
+                            backend, model, kok=ROOT, zorla=False, exe=find_exe(backend),
+                            effort=base_effort, only_gemini=(ONLY_GEMINI and backend == "agy"),
+                        )
+                        if not dogr.get("gecerli"):
+                            raise _gecersiz_model_hatasi_uret(
+                                backend, model, dogr.get("neden") or "",
+                                effort=base_effort, exe=find_exe(backend),
+                            )
+                        if (dogr.get("cozumlenen") and not dogr.get("bilinmiyor")
+                                and dogr["cozumlenen"] != model):
+                            model = dogr["cozumlenen"]
+                            meta["model"] = model
+                    except InvalidModelError:
+                        raise
+                    except Exception:
+                        pass
+
                 if backend == "devin":
                     res = _call_devin(system_prompt, user_prompt, base_effort, model, tools)
                 elif backend == "claude":
@@ -1695,6 +1880,33 @@ def query_claude(system_prompt: str, user_prompt: str,
                 break
             except CallAborted:
                 (TRACE_DIR / "current.json").write_text("{}", encoding="utf-8")
+                raise
+            except InvalidModelError as e:
+                hedef_id = meta.get("task") or meta.get("sprint") or ""
+                B.motor_oneri_yaz(
+                    backend, model, hedef_id, str(e), _motor_alternatifler(backend),
+                    tur="gecersiz_model", oneriler=e.oneriler, mevcut_modeller=e.mevcut_modeller,
+                )
+                B.audit("engine", "model_gecersiz", gorev_id=meta.get("task") or None,
+                        detay={"backend": backend, "model": model,
+                               "oneriler": [m["id"] for m in e.oneriler[:5]]})
+                if (MODEL_OTOMATIK_GECIS or os.getenv("STUDIO_MODEL_OTOMATIK_GECIS") == "1") and e.oneriler:
+                    yeni_m = e.oneriler[0]["id"]
+                    print(f"  [!] '{model}' artık {backend} listesinde yok; otomatik olarak '{yeni_m}' seçildi.",
+                          file=sys.stderr)
+                    model = yeni_m
+                    meta["model"] = model
+                    B.motor_oneri_temizle()
+                    trace_begin(meta)
+                    continue
+                if model_bekle and MODEL_SECIM_BEKLE > 0:
+                    secim = _model_secimi_bekle(e, meta.get("task") or "")
+                    if secim is not None:
+                        backend, model = secim
+                        meta["backend"] = backend
+                        meta["model"] = model
+                        trace_begin(meta)
+                        continue
                 raise
             except CliStalledError as e:
                 # Asılı çağrıyı sınırlı sayıda yeniden dene; tükenince
@@ -2415,10 +2627,10 @@ def run_agent(agent: dict, brief: str, state: dict, force: bool = False,
             "model": model,
             "tools": tools,
         }
-        output = query_claude(system, user, backend, model, effort, meta, tools)
+        output = query_claude(system, user, backend, model, effort, meta, tools, model_bekle=True)
         if target.endswith(".html") and not _html_gecerli(output):
             print("       [!] çıktı geçerli HTML değil; bir kez yeniden deneniyor.")
-            output = query_claude(system, user, backend, model, effort, meta, tools)
+            output = query_claude(system, user, backend, model, effort, meta, tools, model_bekle=True)
             if not _html_gecerli(output):
                 raise RuntimeError(f"{target}: model geçerli HTML üretmedi (ilk 120 karakter: {output.strip()[:120]!r})")
 
@@ -2484,11 +2696,13 @@ def execute_pipeline(org: dict, brief: str, args):
     print(f"  🏢 {org['company_name']}")
     print(f"  📦 {org['project']}")
     if BACKEND == "devin":
-        engine = f"Devin AI (devin) · {DEVIN_MODEL or 'varsayılan model'}"
+        engine = f"Devin AI (devin) · {_db_varsayilan_model('devin') or DEVIN_MODEL or 'varsayılan model'}"
         if DEVIN_CLOUD:
             engine += " [cloud]"
+    elif BACKEND == "claude":
+        engine = f"Claude Code (claude) · {_db_varsayilan_model('claude') or CLAUDE_MODEL}"
     else:
-        engine = f"Antigravity (agy) · {AGY_MODEL}"
+        engine = f"Antigravity (agy) · {_dinamik_agy_model(EFFORT) or 'dinamik'}"
     print(f"  🤖 {engine} (effort: {EFFORT})")
     print(f"{'=' * 60}")
 
@@ -2646,7 +2860,7 @@ def run_planner(org: dict, brief: str, force: bool = False) -> dict:
                 "target": "studio.db", "backend": backend,
                 "model": model, "tools": tools}
         raw = query_claude(agent["system_prompt"] + SYSTEM_SUFFIX, user,
-                           backend, model, effort, meta, tools)
+                           backend, model, effort, meta, tools, model_bekle=True)
 
         cleaned = strip_fence(raw).strip()
         if cleaned.startswith("```"):
@@ -3455,7 +3669,7 @@ def _onarim_calistir(ON, task, sprint, agent, backend, model, effort, pre_task_g
         meta = {"seq": _trace_seq(), "role": task["role"], "title": agent["title"], "target": f"onarim-tur{tur}",
                 "backend": backend, "model": model, "tools": ON.ARACLAR, "task": task["id"], "sprint": sprint["id"]}
         try:
-            yanit = query_claude(sistem, kullanici, backend, model, effort, meta, ON.ARACLAR)
+            yanit = query_claude(sistem, kullanici, backend, model, effort, meta, ON.ARACLAR, model_bekle=True)
         except RuntimeError as e:
             raise _OnarimHata(f"onarım çağrısı başarısız: {e}")
         ozet = (yanit or "").strip().splitlines()
@@ -3611,7 +3825,7 @@ def execute_task(org: dict, task: dict, sprint: dict, brief: str, board: dict,
                 "target": target, "backend": backend, "model": model,
                 "tools": tools, "task": task["id"], "sprint": sprint["id"]}
         try:
-            output = query_claude(system, user, backend, model, effort, meta, tools)
+            output = query_claude(system, user, backend, model, effort, meta, tools, model_bekle=True)
         except RuntimeError as e:
             B.mark(board, task["id"], B.FAILED, str(e)[:200])
             git_auto_commit(f"studio: görev FAILED — {task['id']}")
@@ -3648,7 +3862,7 @@ def execute_task(org: dict, task: dict, sprint: dict, brief: str, board: dict,
                     f"Lütfen mevcut çalışan kodu ve paketleri koruyarak yalnızca bu hatayı düzelt ve dosyaları eksiksiz yeniden üret."
                 )
                 try:
-                    output = query_claude(system, repair_user, backend, model, effort, meta, tools)
+                    output = query_claude(system, repair_user, backend, model, effort, meta, tools, model_bekle=True)
                 except Exception as e:
                     print(f"     [!] Onarım çağrısı başarısız: {e}", file=sys.stderr)
                     break

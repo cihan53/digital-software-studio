@@ -17,6 +17,7 @@ import studio_board as B  # noqa: E402
 
 KIMLIK_RX = re.compile(r"OAuth session expired|Failed to authenticate|credits balance too low|Invalid API key|not logged in", re.I)
 KOTA_RX = re.compile(r"rate limit|usage limit|quota|429|overloaded", re.I)
+MODEL_RX = re.compile(r"invalid model selection|not recognized as a known model|unknown model|artık mevcut değil", re.I)
 DIFF_LIMIT = 200_000
 
 
@@ -53,6 +54,17 @@ def bekleme_nedeni(board: dict | None, ctrl: dict, kosucu: bool, onay_bekliyor: 
             fk = {"neden": str(fk)}
         return {"kod": "faz_kapanis_engeli", "mesaj": f"{fk.get('faz', 'Faz')} kapanışa hazır değil: {fk.get('neden', '')}" + (f"; düzeltme talebi {fk['talep']} çözülünce ilerler." if fk.get("talep") else ""),
                 "eylem": "Talepler sekmesinden düzeltme talebini izleyin; zorla ilerletmek için Fazlar → sonraki faza geç"}
+    ms = ctrl.get("model_secimi_bekliyor") if kosucu else None
+    if ms:
+        try:
+            ms = json.loads(ms) if isinstance(ms, str) else ms
+        except ValueError:
+            ms = {"model": str(ms)}
+        onerilen = ms.get("onerilen") or ""
+        oneri_ek = f" Önerilen: {onerilen}." if onerilen else ""
+        return {"kod": "model_secimi",
+                "mesaj": f"Ayarlı {ms.get('backend', 'AI')} modeli '{ms.get('model', '?')}' artık listede yok; yeni model seçimi bekleniyor.{oneri_ek}",
+                "eylem": f"Üst uyarı bandından model seçin veya ./basla.sh --model {onerilen or '<model>'} {ms.get('backend', 'agy')}"}
     lb = ctrl.get("limit_bekliyor") if kosucu else None
     if lb:
         try:
@@ -79,6 +91,9 @@ def bekleme_nedeni(board: dict | None, ctrl: dict, kosucu: bool, onay_bekliyor: 
         m = KIMLIK_RX.search(tail[-3000:]).group(0)
         return {"kod": "kimlik", "mesaj": f"Kimlik/hesap hatası: '{m}'. Bu kota değil; yeniden denemek işe yaramaz.",
                 "eylem": "AI CLI'ya yeniden giriş yap (ör. claude /login), sonra koşucuyu yeniden başlat"}
+    if MODEL_RX.search(tail[-3000:]):
+        return {"kod": "gecersiz_model", "mesaj": "Ayarlı AI modeli sağlayıcı listesinde artık bulunmuyor (kaldırılmış veya adı değişmiş).",
+                "eylem": "Üst uyarı bandından güncel bir model seçin veya ./basla.sh --modeller"}
     if not kosucu:
         return {"kod": "kosucu_yok", "mesaj": "Koşucu çalışmıyor.", "eylem": "Üst bardan '▶ Koşucuyu Başlat' tıklayın veya terminalden ./basla.sh"}
     if not board:

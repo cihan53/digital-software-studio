@@ -99,9 +99,11 @@
   </select>
   <select id="motor-model" onchange="motorModelDegis()"
           title="Boş bırakılırsa backend varsayılanı kullanılır"></select>
+  <button type="button" onclick="modelleriYukle(true)" title="Sağlayıcıdan güncel model listesini yenile">🔄</button>
   <button onclick="yeniOturum()">🗑 Yeni Oturum</button>
   <a href="/"><button>⌂</button></a>
 </div>
+<div id="sohbet-model-uyari" class="gizli" style="background:rgba(245,158,11,0.14);border-bottom:1px solid rgba(245,158,11,0.4);padding:8px 18px;font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"></div>
 <div class="icerik" style="max-width:1200px">
   <div class="duzen">
     <div class="sohbet">
@@ -616,17 +618,37 @@ async function musteriCanliyaAlTekil(tid){
   }catch(e){toast('Tekil dağıtım hatası: '+e);}
 }
 let motorKuruldu=false;
-// Bilinen model listeleri — panel.html motorModal ile aynı kaynak.
-const MODELLER={
-  agy:['gemini-3.8-flash-high','gemini-3.8-flash-medium','gemini-3.8-flash-low'],
-  claude:['sonnet','opus','haiku','fable'],
-  devin:['swe-2','swe-2-high','opus','codex'],
+// Dinamik model listeleri — GET /api/modeller üzerinden canlı yüklenir.
+let MODELLER={
+  agy:[],
+  claude:[{id:'sonnet',ad:'Claude Sonnet (sonnet)'},{id:'opus',ad:'Claude Opus (opus)'},{id:'haiku',ad:'Claude Haiku (haiku)'}],
+  devin:[],
 };
+async function modelleriYukle(yenile=false){
+  try{
+    const d=await(await fetch('/api/modeller'+(yenile?'?yenile=1':''))).json();
+    if(d&&d.ok&&d.backendler){
+      for(const b of ['agy','claude','devin']){
+        if(d.backendler[b]&&Array.isArray(d.backendler[b].modeller)&&d.backendler[b].modeller.length){
+          MODELLER[b]=d.backendler[b].modeller;
+        }
+      }
+      const eski=$('motor-model').value;
+      motorModelDoldur();
+      if(eski){ motorSecenekEkle($('motor-model'),eski); $('motor-model').value=eski; }
+      if(yenile) toast('Güncel model listesi yenilendi.');
+    }
+  }catch(e){ if(yenile) toast('Model listesi alınamadı: '+e); }
+}
 function motorModelDoldur(){
   const b=$('motor-backend').value, sel=$('motor-model'), liste=MODELLER[b]||[];
   sel.innerHTML='<option value="">— varsayılan —</option>'+
-    liste.map(m=>`<option value="${m}">${m}</option>`).join('')+
-    (liste.length?'<option value="__ozel">✏ Özel (elle yaz)…</option>':'');
+    liste.map(m=>{
+      const id=typeof m==='string'?m:m.id;
+      const ad=(typeof m==='object'&&m.ad&&m.ad!==id)?`${m.ad} — ${id}`:id;
+      return `<option value="${esc(id)}">${esc(ad)}</option>`;
+    }).join('')+
+    (b?'<option value="__ozel">✏ Özel (elle yaz)…</option>':'');
 }
 function motorBackendDegis(){motorModelDoldur();motorDegis();}
 async function motorModelDegis(){
@@ -643,11 +665,35 @@ function motorSecenekEkle(sel,model){
   const o=document.createElement('option');o.value=model;o.textContent=model;
   sel.insertBefore(o,sel.lastChild);
 }
+async function sohbetOnerilenSec(backend,model){
+  $('motor-backend').value=backend;
+  motorModelDoldur();
+  motorSecenekEkle($('motor-model'),model);
+  $('motor-model').value=model;
+  await motorDegis();
+}
 function motorGoster(m){
   const rz=$('motor-rozet');
-  rz.textContent='⚙ '+(m.backend||'?')+(m.model?'/'+m.model:'');
+  rz.textContent=(m.gecerli===false?'⚠ ':'⚙ ')+(m.backend||'?')+(m.model?'/'+m.model:'');
   rz.title='Aktif motor: '+(m.backend||'?')+(m.model?' / '+m.model:'')+
-    (m.override?' (panel override)':' (varsayılan)');
+    (m.override?' (panel override)':' (varsayılan)')+(m.gecerli===false?' — MODEL SİLİNMİŞ':'');
+  const uy=$('sohbet-model-uyari');
+  if(uy){
+    if(m.gecerli===false){
+      const on=(m.oneriler||[]).slice(0,3);
+      let btns='';
+      for(const x of on){
+        const id=typeof x==='string'?x:x.id;
+        const ad=(typeof x==='object'&&x.ad&&x.ad!==id)?x.ad:id;
+        btns+=` <button onclick="sohbetOnerilenSec('${esc(m.backend||'agy')}','${esc(id)}')">✓ ${esc(ad)}</button>`;
+      }
+      uy.innerHTML=`<span>⚠ Sohbet modeli <code>${esc(m.model||'?')}</code> artık <b>${esc(m.backend||'agy')}</b> listesinde bulunmuyor.</span>`+
+        (btns?`<span>Önerilen:${btns}</span>`:'<span>Lütfen yukarıdan güncel bir model seçin.</span>');
+      uy.classList.remove('gizli');
+    }else{
+      uy.classList.add('gizli');
+    }
+  }
   if(!motorKuruldu){
     motorKuruldu=true;
     // Yalnızca ilk yüklemeyi kontrollere yansıt; kullanıcı yazıyorsa ezme.
@@ -656,6 +702,7 @@ function motorGoster(m){
     if(m.override&&m.model){motorSecenekEkle($('motor-model'),m.model);$('motor-model').value=m.model;}
   }
 }
+modelleriYukle(false);
 async function motorDegis(){
   const backend=$('motor-backend').value;
   const model=$('motor-model').value.trim();

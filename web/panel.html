@@ -93,6 +93,7 @@
   <button id="bDuraklat" onclick="kontrol('duraklat')">⏸ Duraklat</button>
   <button id="bSurdur" class="gizli" onclick="kontrol('surdur')">▶ Sürdür</button>
   <button id="bYenidenBaslat" class="kucuk" onclick="kontrol('yeniden_baslat')" title="Koşucu sürecini sıfırdan yeniden başlat">🔄 Yeniden Başlat</button>
+  <button id="bModel" class="kucuk" onclick="motorSec('GENEL')" title="Proje geneli aktif model ve motor ayarı">🤖 Model</button>
   <button onclick="onayla()">💰 Kota Onayla</button>
   <label class="soluk" title="Atla/Geç aksiyonlarında çalışan çağrıyı anında keser" style="cursor:pointer">
     <input type="checkbox" id="forceChk"> ⚡ anında kes</label>
@@ -112,8 +113,12 @@
       <option value="claude">claude — Claude Code CLI</option>
       <option value="devin">devin — Devin AI</option>
     </select>
-    <label class="soluk">Model</label>
+    <label class="soluk" style="display:flex;justify-content:space-between;align-items:center">
+      <span>Model</span>
+      <button type="button" class="kucuk" onclick="modelleriYukle(true)" title="Sağlayıcı CLI'dan güncel model listesini çek">🔄 Listeyi Yenile</button>
+    </label>
     <select id="mmModel"></select>
+    <div id="mmModelUyari" class="soluk" style="font-size:11px;margin:4px 0 8px"></div>
     <div style="text-align:right">
       <button onclick="motorModalKapat()">Vazgeç</button>
       <button onclick="motorModalTamam()" style="margin-left:6px">Uygula</button>
@@ -410,17 +415,77 @@ async function ozetYukle(){
     }
     const mb=document.getElementById('motor-banner');
     const mo=d.motor_oneri;
-    if(mo){
-      let btns='';
-      for(const b of (mo.alternatifler||[]))
-        btns+=` <button onclick="motorSec('${esc(mo.hedef||'')}','${b}')">`+
-              `${b}'ya geç</button>`;
-      mb.innerHTML=`⚠ <b>${esc(mo.backend)}</b> kotası bekleniyor `+
-        `<span class="soluk">(${esc(mo.hedef||'aktif görev')})</span> — `+
-        `devam etmek için motor değiştirin:${btns}`+
-        ` <span class="soluk">veya <code>./basla.sh --motor ${esc(mo.hedef||'&lt;görev&gt;')} &lt;backend&gt;</code></span>`;
+    const md=d.model_durumu;
+    const bModel=document.getElementById('bModel');
+    if(bModel && md){
+      if(md.gecerli===false){
+        bModel.textContent='⚠ Model Silinmiş';
+        bModel.classList.add('tehlike');
+        bModel.title=md.neden||'Ayarlı model artık mevcut değil';
+      }else{
+        bModel.classList.remove('tehlike');
+        const mEtiket=md.cozumlenen||md.mevcut_model||'dinamik';
+        bModel.textContent=`🤖 ${md.backend}/${mEtiket}`;
+        bModel.title=`Aktif varsayılan model (${md.ayar_kaynagi||'dinamik'}): ${md.backend}/${mEtiket}`;
+      }
+    }
+    const gecersizBilgi=(mo && mo.tur==='gecersiz_model') ? mo
+      : (md && md.gecerli===false ? {
+          tur:'gecersiz_model', backend:md.backend, model:md.mevcut_model,
+          hedef:'GENEL', reason:md.neden, oneriler:md.oneriler||[],
+          mevcut_modeller:md.mevcut_modeller||[], alternatifler:[]
+        } : null);
+    if(gecersizBilgi){
+      const mbKey='gm:'+(gecersizBilgi.backend||'')+':'+(gecersizBilgi.model||'')+':'+(gecersizBilgi.hedef||'')+':'+(gecersizBilgi.oneriler||[]).map(x=>x.id||x).join(',');
+      if(mb.dataset.key!==mbKey){
+        mb.dataset.key=mbKey;
+        const bnd=gecersizBilgi.backend||'agy';
+        const onList=(gecersizBilgi.oneriler||[]).map(x=>typeof x==='string'?{id:x,ad:x}:x);
+        const canliListe=(gecersizBilgi.mevcut_modeller&&gecersizBilgi.mevcut_modeller.length)
+          ? gecersizBilgi.mevcut_modeller : (MODELLER[bnd]||[]);
+        let hizli='';
+        for(const m of onList.slice(0,3)){
+          const etiket=(m.ad&&m.ad!==m.id)?m.ad:m.id;
+          hizli+=` <button class="yesil" onclick="modelHizliSec('${esc(bnd)}','${esc(m.id)}','${esc(gecersizBilgi.hedef||'')}')">✓ ${esc(etiket)}</button>`;
+        }
+        const opts=canliListe.map(m=>{
+          const id=typeof m==='string'?m:m.id;
+          const ad=(typeof m==='object'&&m.ad&&m.ad!==id)?`${m.ad} (${id})`:id;
+          return `<option value="${esc(id)}">${esc(ad)}</option>`;
+        }).join('');
+        let altBtns='';
+        for(const b of (gecersizBilgi.alternatifler||[]))
+          altBtns+=` <button onclick="motorSec('${esc(gecersizBilgi.hedef||'')}','${esc(b)}')">${esc(b)}'ya geç</button>`;
+        mb.innerHTML=`⚠ <b>${esc(bnd)}</b> modeli <code>${esc(gecersizBilgi.model||'?')}</code> artık mevcut değil (listeden kaldırılmış) `+
+          `<span class="soluk">(${esc(gecersizBilgi.hedef||'proje varsayılanı')})</span> — `+
+          `<b>Önerilen:</b>${hizli}`+
+          `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">`+
+            `<span class="soluk">veya listeden seç:</span> `+
+            `<select id="mbModelSec" style="max-width:340px">${opts||'<option value="">(liste boş)</option>'}</select>`+
+            `<button onclick="modelBannerSec('${esc(bnd)}','${esc(gecersizBilgi.hedef||'')}')">Uygula</button>`+
+            `<button class="kucuk" onclick="modelleriYukle(true,true)">🔄 Listeyi Yenile</button>`+
+            altBtns+
+          `</div>`;
+      }
       mb.classList.remove('gizli');
-    }else mb.classList.add('gizli');
+    }else if(mo){
+      const mbKey='kota:'+(mo.backend||'')+':'+(mo.hedef||'')+':'+(mo.alternatifler||[]).join(',');
+      if(mb.dataset.key!==mbKey){
+        mb.dataset.key=mbKey;
+        let btns='';
+        for(const b of (mo.alternatifler||[]))
+          btns+=` <button onclick="motorSec('${esc(mo.hedef||'')}','${esc(b)}')">`+
+                `${esc(b)}'ya geç</button>`;
+        mb.innerHTML=`⚠ <b>${esc(mo.backend)}</b> kotası bekleniyor `+
+          `<span class="soluk">(${esc(mo.hedef||'aktif görev')})</span> — `+
+          `devam etmek için motor değiştirin:${btns}`+
+          ` <span class="soluk">veya <code>./basla.sh --motor ${esc(mo.hedef||'&lt;görev&gt;')} &lt;backend&gt;</code></span>`;
+      }
+      mb.classList.remove('gizli');
+    }else{
+      mb.dataset.key='';
+      mb.classList.add('gizli');
+    }
     const kb=document.getElementById('kota-banner');
     const ob=d.onay_bekliyor;
     if(ob){
@@ -603,37 +668,109 @@ async function kontrol(aks,gorev,force){
   toast(d.mesaj); ozetYukle(); panoYukle();
 }
 let motorOverrides={};
-// Bilinen model listeleri — agy `agy models` çıktısından, claude takma adlarından.
-// Seçilemeyen/özel model gerekirse '✏ Özel…' serbest girişe düşer.
-const MODELLER={
-  agy:['gemini-3.8-flash-high','gemini-3.8-flash-medium','gemini-3.8-flash-low'],
-  claude:['sonnet','opus','haiku','fable'],
-  devin:['swe-2','swe-2-high','opus','codex'],
+// Dinamik model listeleri — GET /api/modeller (agy models / devin models / claude takma adları).
+// Sağlayıcı modelleri değiştiğinde otomatik güncellenir; özel ad gerekirse '✏ Özel…' kullanılır.
+let MODELLER={
+  agy:[],
+  claude:[{id:'sonnet',ad:'Claude Sonnet (sonnet)'},{id:'opus',ad:'Claude Opus (opus)'},{id:'haiku',ad:'Claude Haiku (haiku)'}],
+  devin:[],
 };
+let MODEL_KATALOG={};
 let mmHedef='';
+async function modelleriYukle(yenile=false, ozetiTazele=false){
+  try{
+    const d=await(await fetch('/api/modeller'+(yenile?'?yenile=1':''))).json();
+    if(d&&d.ok&&d.backendler){
+      MODEL_KATALOG=d.backendler;
+      for(const b of ['agy','claude','devin']){
+        if(d.backendler[b]&&Array.isArray(d.backendler[b].modeller)&&d.backendler[b].modeller.length){
+          MODELLER[b]=d.backendler[b].modeller;
+        }
+      }
+      if(!document.getElementById('motorModal').classList.contains('gizli')) mmModelDoldur();
+      if(yenile) toast('Güncel model listesi yenilendi.');
+      if(ozetiTazele){
+        const mb=document.getElementById('motor-banner');
+        if(mb) mb.dataset.key='';
+        ozetYukle();
+      }
+    }
+  }catch(e){ if(yenile) toast('Model listesi alınamadı: '+e); }
+}
 function mmModelDoldur(){
   const b=document.getElementById('mmBackend').value;
-  const sel=document.getElementById('mmModel'); sel.innerHTML='';
-  sel.innerHTML='<option value="">— varsayılan —</option>'+
-    MODELLER[b].map(m=>`<option value="${m}">${m}</option>`).join('')+
+  const sel=document.getElementById('mmModel');
+  const eskiSecim=sel.value;
+  const liste=MODELLER[b]||[];
+  const kat=MODEL_KATALOG[b]||{};
+  sel.innerHTML='<option value="">— dinamik varsayılan —</option>'+
+    liste.map(m=>{
+      const id=typeof m==='string'?m:m.id;
+      const ad=(typeof m==='object'&&m.ad&&m.ad!==id)?`${m.ad} — ${id}`:id;
+      return `<option value="${esc(id)}">${esc(ad)}</option>`;
+    }).join('')+
     '<option value="__ozel">✏ Özel (elle yaz)…</option>';
+  if(eskiSecim && [...sel.options].some(o=>o.value===eskiSecim)) sel.value=eskiSecim;
+  else if(mmHedef==='GENEL' && kat.gecerli && kat.cozumlenen && [...sel.options].some(o=>o.value===kat.cozumlenen))
+    sel.value=kat.cozumlenen;
+  const uy=document.getElementById('mmModelUyari');
+  if(uy){
+    if(kat.gecerli===false){
+      const on=(kat.oneriler||[]).slice(0,3).map(x=>x.id||x).join(', ');
+      uy.innerHTML=`<span class="hata-mtn">⚠ ${esc(kat.neden||'Ayarlı model artık mevcut değil')}</span>`+(on?` · Önerilen: <b>${esc(on)}</b>`:'');
+    }else if(kat.hata){
+      uy.textContent=`ℹ ${kat.hata}`;
+    }else{
+      uy.textContent=liste.length?`${liste.length} güncel model (${kat.kaynak||b})`:'Model listesi yükleniyor…';
+    }
+  }
 }
 function motorModalKapat(){document.getElementById('motorModal').classList.add('gizli');}
 function motorSec(hedef,backend){
-  if(!hedef){hedef=prompt('Hedef görev veya sprint (örn. S23-T1 veya S23):',''); if(!hedef)return;}
+  if(!hedef){hedef=prompt('Hedef görev, sprint veya GENEL (örn. S23-T1, S23, GENEL):','GENEL'); if(!hedef)return;}
   if(backend){motorUygula(hedef,backend,''); return;}  // öneri bandı butonu: tek tık
   mmHedef=hedef;
-  document.getElementById('mmHedef').textContent=hedef;
+  document.getElementById('mmHedef').textContent=hedef==='GENEL'?'GENEL (Tüm Proje Varsayılanı)':hedef;
+  const ov=motorOverrides[hedef];
+  if(ov&&ov.backend) document.getElementById('mmBackend').value=ov.backend;
   mmModelDoldur();
+  if(ov&&ov.model){
+    const sel=document.getElementById('mmModel');
+    if(![...sel.options].some(o=>o.value===ov.model)){
+      const o=document.createElement('option'); o.value=ov.model; o.textContent=ov.model+' (kayıtlı)';
+      sel.insertBefore(o,sel.lastChild);
+    }
+    sel.value=ov.model;
+  }
   document.getElementById('motorModal').classList.remove('gizli');
+  if(!(MODELLER[document.getElementById('mmBackend').value]||[]).length) modelleriYukle(false);
 }
 async function motorModalTamam(){
   if(!mmHedef){motorModalKapat();toast('Önce panodan bir görev veya sprint ⚙ seçin.');return;}
   const backend=document.getElementById('mmBackend').value;
   let model=document.getElementById('mmModel').value;
-  if(model==='__ozel'){model=prompt('Model adı:',''); if(model===null)return;}
+  let ozel=false;
+  if(model==='__ozel'){model=prompt('Model adı:',''); if(model===null)return; ozel=true;}
   motorModalKapat();
-  motorUygula(mmHedef,backend,model);
+  if(mmHedef==='GENEL'){
+    await modelHizliSec(backend,model,'GENEL',ozel);
+  }else{
+    motorUygula(mmHedef,backend,model);
+  }
+}
+async function modelHizliSec(backend,model,hedef,ozel=false){
+  const d=await(await fetch('/api/modeller/sec',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({backend:backend,model:model||'',hedef:hedef||'',ozel:!!ozel,tekrar_dene:true})})).json();
+  toast(d.mesaj||(d.ok?'Model güncellendi':'Model ayarlanamadı'));
+  const mb=document.getElementById('motor-banner');
+  if(mb) mb.dataset.key='';
+  await modelleriYukle(false);
+  ozetYukle(); panoYukle();
+}
+function modelBannerSec(backend,hedef){
+  const sel=document.getElementById('mbModelSec');
+  if(!sel||!sel.value){toast('Lütfen listeden bir model seçin.');return;}
+  modelHizliSec(backend,sel.value,hedef||'GENEL');
 }
 async function motorUygula(hedef,backend,model){
   const d=await(await fetch('/api/kontrol',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1425,7 +1562,7 @@ async function onayVer(id,karar){
 }
 
 // ---------- döngü ----------
-ozetYukle(); panoYukle(); onayYukle(true);
+modelleriYukle(false); ozetYukle(); panoYukle(); onayYukle(true);
 setInterval(ozetYukle,2500);
 setInterval(onayYukle,5000);
 setInterval(()=>{ if(aktifSekme==='pano')panoYukle(); if(aktifSekme==='canli')canliYukle();
