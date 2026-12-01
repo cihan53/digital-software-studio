@@ -1,6 +1,6 @@
 {
-  "version": "1.10.151",
-  "released": "2026-11-27",
+  "version": "1.10.152",
+  "released": "2026-12-01",
   "description": "Digital Software Studio — Framework güncelleme",
   "tracked_files": [
     "scripts/cozum_kaniti.py",
@@ -68,6 +68,13 @@
   ],
   "protected_files": [],
   "changelog": [
+    {
+      "version": "1.10.152",
+      "date": "2026-12-01",
+      "changes": [
+        "Merge pull request #393 from cihan53/feature/392"
+      ]
+    },
     {
       "version": "1.10.151",
       "date": "2026-11-27",
